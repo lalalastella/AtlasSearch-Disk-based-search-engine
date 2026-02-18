@@ -1,0 +1,14 @@
+{
+  "indexed_documents": 55393,
+  "unique_tokens": 1030826,
+  "final_index_size_kb": 245297.42,
+  "partial_offloads": 15,
+  "elapsed_seconds": 590.82,
+  "unreadable_json_files": 0,
+  "skipped_no_url": 0,
+  "paths": {
+    "doc_table": "index_out\\doc_table.tsv",
+    "final_index": "index_out\\final_index.tsv",
+    "partials_dir": "index_out\\partials"
+  }
+}
