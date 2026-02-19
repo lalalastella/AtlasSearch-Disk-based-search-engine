@@ -153,7 +153,7 @@ def partial_reader(path):
             postings = json.loads(postings_json)
             yield term, postings
 
-def kway_merge_partials(partial_paths, final_index_path, merge_progress_every=5000):
+def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000):
     """
     K-way merge sorted partial files into one sorted final index.
     Prints merge progress periodically (unique terms written).
@@ -170,6 +170,7 @@ def kway_merge_partials(partial_paths, final_index_path, merge_progress_every=50
             continue
 
     os.makedirs(os.path.dirname(final_index_path), exist_ok=True)
+    offsets = {}
     unique_tokens = 0
 
     with open(final_index_path, "w", encoding="utf-8") as out:
@@ -199,15 +200,26 @@ def kway_merge_partials(partial_paths, final_index_path, merge_progress_every=50
 
             merged.sort(key=lambda p: p[0])
 
+            pos = out.tell()
+            offsets[term] = pos
+            
             out.write(term)
             out.write("\t")
             out.write(json.dumps(merged, separators=(",", ":")))
             out.write("\n")
 
+            out.write(term)
+            out.write("\t")
+            out.write(json.dumps(merged, separators=(",", ":")))
+            out.write("\n")
+            
             unique_tokens += 1
             if unique_tokens % merge_progress_every == 0:
                 # newline so it doesn't fight with the carriage-return progress line
                 print(f"\nMERGE  wrote unique terms: {unique_tokens}", flush=True)
+
+    with open(offsets_path, "w", encoding="utf-8") as f:
+        json.dump(offsets, f)
 
     return unique_tokens
 
@@ -375,8 +387,10 @@ def index_corpus(
 
     # merge
     print("\nStarting k-way merge of partial indexes...", flush=True)
+    
     # (Merge stage progress is printed by kway_merge_partials every merge_progress_every unique terms.)
-    unique_tokens = kway_merge_partials(partial_paths, final_index_path, merge_progress_every=5000)
+    offsets_path = os.path.join(out_dir, "term_offsets.json")
+    unique_tokens = kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000)
     print(f"\nMERGE done. unique_terms={unique_tokens:,}", flush=True)
 
     # stats (disk size in KB: final artifacts only)

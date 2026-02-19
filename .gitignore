@@ -1,0 +1,10 @@
+# ignore dataset
+DEV/
+developer.zip
+
+# ignore generated index files
+index_out/
+
+# ignore jupyter cache
+.ipynb_checkpoints/
+
