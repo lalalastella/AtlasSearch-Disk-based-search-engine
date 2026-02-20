@@ -15,9 +15,7 @@ def get_stemmer():
         from nltk.stem import PorterStemmer
     except ImportError as e:
         raise SystemExit(
-            "Missing dependency: nltk\n"
-            "Install with: pip install nltk\n"
-            "Then rerun."
+            "Missing dependency."
         ) from e
     return PorterStemmer()
 
@@ -30,7 +28,7 @@ def extract_text_fields(html_content: str):
     if not html_content:
         return "", "", "", ""
 
-    # Try lxml (fast and tolerant)
+    # Try lxml 
     try:
         from lxml import html as lxml_html
         doc = lxml_html.fromstring(html_content)
@@ -156,7 +154,7 @@ def partial_reader(path):
 def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000):
     """
     K-way merge sorted partial files into one sorted final index.
-    Prints merge progress periodically (unique terms written).
+    Prints merge progress periodically.
     """
     iters = [partial_reader(p) for p in partial_paths]
     heap = []
@@ -208,10 +206,10 @@ def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_pro
             out.write(json.dumps(merged, separators=(",", ":")))
             out.write("\n")
 
-            out.write(term)
-            out.write("\t")
-            out.write(json.dumps(merged, separators=(",", ":")))
-            out.write("\n")
+            # out.write(term)
+            # out.write("\t")
+            # out.write(json.dumps(merged, separators=(",", ":")))
+            # out.write("\n")
             
             unique_tokens += 1
             if unique_tokens % merge_progress_every == 0:
@@ -223,7 +221,7 @@ def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_pro
 
     return unique_tokens
 
-# ---------- File collection ----------
+# File collection
 def collect_json_paths(corpus_root):
     """
     Pre-scan all .json files under corpus_root so we can show a true percentage progress bar.
@@ -236,7 +234,7 @@ def collect_json_paths(corpus_root):
                 paths.append(os.path.join(root, name))
     return paths
 
-# ---------- Main indexer ----------
+# Indexer
 def index_corpus(
     corpus_root,
     out_dir,
