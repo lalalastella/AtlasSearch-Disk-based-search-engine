@@ -206,11 +206,6 @@ def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_pro
             out.write(json.dumps(merged, separators=(",", ":")))
             out.write("\n")
 
-            # out.write(term)
-            # out.write("\t")
-            # out.write(json.dumps(merged, separators=(",", ":")))
-            # out.write("\n")
-            
             unique_tokens += 1
             if unique_tokens % merge_progress_every == 0:
                 # newline so it doesn't fight with the carriage-return progress line
