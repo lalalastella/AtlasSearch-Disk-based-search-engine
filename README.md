@@ -1,34 +1,52 @@
-# Milestone 1 — Index Construction (Developer)
+# ICS Search Engine Assignment (Developer Track)
+## Milestone 1 + Milestone 2 README
 
-This repository contains a **Milestone 1 (M1)** indexer for the ICS Search Engine assignment.  
-It builds an **on-disk inverted index** from a corpus of JSON web pages organized by domain folders (e.g., `xtune_ics_uci_edu/`, `www-db_ics_uci_edu/`).
+This repository contains an **on-disk search engine pipeline** for the ICS Search Engine assignment:
 
-M1 focuses on **index construction** only: generating an inverted index with **term frequency (tf)** per document, writing it to disk, and reporting required corpus/index analytics.
+- **Milestone 1 (M1): Index Construction** via `indexer.py`
+- **Milestone 2 (M2): Retrieval / Query Processing** via `retrieval.py` *(renamed from `search_m2.py`)*
+
+The implementation is designed for the **Developer** option:
+- builds an inverted index on disk (not in a database),
+- performs **multiple partial-index offloads** during indexing,
+- reads postings from disk on demand during retrieval (instead of loading the full inverted index into memory).
 
 ---
 
-## What `indexer.py` Does
+## Project Overview
 
-`indexer.py` implements a **block-based (SPIMI-style)** inverted index builder with:
+### `indexer.py` (Milestone 1)
+Builds an **on-disk inverted index** from a corpus of JSON web pages organized by domain folders (e.g., `xtune_ics_uci_edu/`, `www-db_ics_uci_edu/`).
 
-1. **Streaming parsing** of JSON pages under a corpus root directory  
-2. **Robust HTML-to-text extraction** (tolerates broken or missing HTML)
-3. **Tokenization** into **alphanumeric sequences**
-4. **Lowercasing + Porter stemming**
-5. **In-memory block accumulation** of an inverted index
-6. **Partial index offloading (flush) to disk** multiple times (≥ 3)
-7. **K-way merge** of partial indexes into a single final index file
-8. Outputs a `stats.json` containing required M1 analytics
+Key features:
+1. Streaming parse of JSON files under a corpus root
+2. Robust HTML text extraction (tolerates broken or missing HTML)
+3. Tokenization into **alphanumeric sequences**
+4. Lowercasing + **Porter stemming**
+5. In-memory block accumulation of inverted index data
+6. **Partial index offload (flush) to disk** multiple times (≥ 3)
+7. **K-way merge** of partial indexes into one final on-disk index
+8. Progress bar in terminal
+9. `stats.json` output for required analytics
 
-It also prints a **terminal progress bar** while indexing so you can tell it is actively running.
+### `retrieval.py` (Milestone 2)
+Implements a **console-based search interface** over the M1 index.
+
+Key features:
+1. Query normalization that matches indexing (alphanumeric tokenization + lowercase + Porter stemming)
+2. **Boolean AND retrieval** (minimum M2 behavior)
+3. Optional **tf-idf ranking** (plus title/heading/bold boosts if present in postings)
+4. Reads postings from disk on demand using byte offsets (does **not** load full inverted index)
+5. Prints top-k URLs with query latency
+6. Includes an `--m2-demo` mode for running common milestone test queries
 
 ---
 
 ## Input Corpus Layout
 
-The indexer expects a corpus root directory containing one or more domain folders, each holding many `.json` files:
+The indexer expects a corpus root directory with one or more domain folders, each containing `.json` files:
 
-```
+```text
 ROOT/
   xtune_ics_uci_edu/
     da5aff1b5ca2bad6....json
@@ -39,72 +57,113 @@ ROOT/
   ...
 ```
 
-Each JSON page should include:
-- `url`: page URL (the indexer removes any `#fragment`)
-- `content`: HTML (or plain text)
-- `encoding`: informational; the indexer reads JSON as UTF-8
+Each JSON page is expected to include at least:
+- `url`
+- `content`
+- `encoding`
+
+The indexer removes any URL fragment (`#...`) before storing the URL in the doc table.
 
 ---
 
-## Indexing Algorithm (High Level)
+## Tokenization / Normalization Rules (Used in M1 and M2)
 
-### 1) Text Extraction (Robust to Bad HTML)
-We extract multiple text fields from each page:
+Both indexing and retrieval follow the same normalization pipeline:
+
+- **Token definition:** maximal consecutive **alphanumeric** sequences
+- **Case normalization:** lowercase
+- **Stemming:** Porter stemmer (NLTK)
+- **No stopword removal**
+
+This keeps indexing and querying consistent.
+
+---
+
+## M1 Index Construction Details (`indexer.py`)
+
+### Text Fields Extracted
+For each page, the indexer extracts:
 - `<title>`
 - headings: `<h1>`, `<h2>`, `<h3>`
 - bold text: `<b>`, `<strong>`
 - full page text
 
-We try to parse HTML using `lxml` (tolerant and fast). If parsing fails, we fall back to a safe tag-stripping method and treat the result as plain text.
+These are used to build postings with forward-compatible field counts.
 
-### 2) Tokenization + Stemming
-For each text field:
-- tokens are **maximal consecutive alphanumeric sequences** (letters/digits)
-- tokens are **lowercased**
-- tokens are **Porter-stemmed** (NLTK PorterStemmer)
+### Posting Format (Forward-Compatible)
+Each posting is stored as:
 
-**No stopword removal** is performed.
-
-### 3) Posting Structure (M1 + Forward-Compatible)
-For each term in a document we write one posting:
-
-```
+```text
 [doc_id, tf_total, tf_title, tf_heading, tf_bold]
 ```
 
-- `tf_total` is the total term frequency in the full page text
-- the other `tf_*` fields count occurrences in specific “important” regions
+- `tf_total`: total term frequency in page text
+- `tf_title`, `tf_heading`, `tf_bold`: frequency in important regions
 
-M1 only *requires* term frequency, but storing region-specific tf makes later ranking/boosting straightforward without re-indexing.
+> M1 only requires term frequency, but storing field-specific counts makes later ranking easier without re-indexing.
 
-### 4) Partial Index Offload (Flush)
-We maintain an in-memory map:
+### Partial Index Offload (Flush)
+The indexer uses a block-based approach:
 
-```
+```text
 term -> list of postings
 ```
 
-When a memory threshold is reached (by document count or approximate postings count), we:
-- sort terms lexicographically
-- sort postings by `doc_id`
-- write a **sorted partial index** file to disk
-- clear the in-memory block and continue
+When the in-memory block reaches a threshold (document count or approximate posting count), it:
+1. sorts terms lexicographically,
+2. sorts postings by `doc_id`,
+3. writes a `partial_XXXX.tsv`,
+4. clears the in-memory block.
 
-This ensures we **do not keep the entire inverted index in memory**, and the builder performs **at least 3 offloads** (required for Developer mode).
+This ensures the entire inverted index is not kept in RAM and supports the Developer requirement of multiple offloads.
 
-### 5) K-way Merge
-After all partial indexes are written, we merge them with a standard **k-way merge**:
-- all partial files are already sorted by term
-- for the same term appearing in multiple partials, we concatenate postings and sort by `doc_id`
-- output is one final sorted inverted index file
+### K-way Merge
+After all partials are written, `indexer.py` merges them into one final sorted index file:
+- all partial files are term-sorted,
+- same-term postings are merged and sorted by `doc_id`,
+- final output is `final_index.tsv`.
 
 ---
 
-## Output Files
+## M2 Retrieval Details (`retrieval.py`)
 
-Running the indexer creates an output directory (default `index_out/`):
+### Startup Strategy
+`retrieval.py` **does not load the entire inverted index into memory**.
 
+Instead, on startup it:
+- scans `final_index.tsv` once,
+- builds a small **lexicon of byte offsets** (`term -> (byte_offset, byte_length)`),
+- loads `doc_table.tsv` (`doc_id -> URL`),
+- reads postings from disk **only for query terms**.
+
+This keeps memory usage lower while still enabling fast lookup.
+
+### Retrieval Behavior
+By default, `retrieval.py` supports:
+- **AND semantics** across all query terms
+- optional **tf-idf ranking** of matched documents
+- top-k result display (default 5)
+
+For strict minimum M2 behavior (boolean only, no ranking):
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv --boolean-only
 ```
+
+### Ranking (Optional but Included)
+If field counts are present in postings, `retrieval.py` can boost:
+- title matches
+- heading matches
+- bold matches
+
+This improves relevance and is useful for later milestones.
+
+---
+
+## Output Files (Generated by M1)
+
+Running `indexer.py` creates an output directory (default `index_out/`):
+
+```text
 index_out/
   doc_table.tsv
   final_index.tsv
@@ -116,64 +175,58 @@ index_out/
 ```
 
 ### `doc_table.tsv`
-Tab-separated mapping from `doc_id` to URL:
-
-```
-doc_id <TAB> url
+Tab-separated mapping:
+```text
+doc_id<TAB>url
 ```
 
 ### `partials/partial_XXXX.tsv`
-Each partial file is sorted by term. Each line:
-
-```
+Each line:
+```text
 term<TAB>[ [doc_id, tf_total, tf_title, tf_heading, tf_bold], ... ]
 ```
-
-The postings list is stored as compact JSON on the same line.
 
 ### `final_index.tsv`
-Same format as partials, but fully merged into one sorted file:
-
-```
-term<TAB>[ [doc_id, tf_total, tf_title, tf_heading, tf_bold], ... ]
-```
+Same format as partials, but fully merged into one sorted index file.
 
 ### `stats.json`
-Contains M1 analytics and build metadata:
-- `indexed_documents`: number of pages indexed
-- `unique_tokens`: number of unique terms (lines in `final_index.tsv`)
-- `final_index_size_kb`: size of final artifacts (index + doc table + stats)
-- `partial_offloads`: number of partial flushes (must be ≥ 3)
-- plus some counters for unreadable JSON files, missing URLs, and timing
+Contains analytics and metadata such as:
+- `indexed_documents`
+- `unique_tokens`
+- `final_index_size_kb`
+- `partial_offloads`
+- timing and error counters
 
 ---
 
-## How to Run
+## Installation
 
-### Install Dependencies
+Install dependencies:
 ```bash
 pip install lxml nltk
 ```
 
-NLTK PorterStemmer does not require additional corpora downloads.
+Notes:
+- `lxml` is used for robust HTML parsing
+- NLTK PorterStemmer does **not** require extra corpus downloads
 
-### Run Indexer
+---
+
+## How to Run (M1)
+
+### Build the Index
 ```bash
 python indexer.py --corpus /path/to/ROOT --out index_out --keep-partials
 ```
 
-Recommended flags:
-- `--keep-partials` keeps intermediate partial files so TAs can verify multiple offloads.
+Recommended:
+- `--keep-partials` so TAs can verify multiple partial offloads.
 
-### Useful Parameters
-- `--flush-docs N`  
-  Flush every N indexed documents (default 5000). Lower this if you want more frequent offloads.
-- `--max-postings M`  
-  Flush when approximate in-memory posting count exceeds M (default 1,200,000).
-- `--progress-every K`  
-  Update the progress bar every K scanned files (default 200).
-- `--max-docs X`  
-  Debug mode: index only the first X documents.
+### Useful M1 Parameters
+- `--flush-docs N` — flush after N indexed documents (default: 5000)
+- `--max-postings M` — flush when approximate in-memory postings exceed M (default: 1,200,000)
+- `--progress-every K` — update terminal progress bar every K scanned files (default: 200)
+- `--max-docs X` — debug mode: index only first X documents
 
 Example:
 ```bash
@@ -182,45 +235,96 @@ python indexer.py --corpus /path/to/ROOT --out index_out --keep-partials --flush
 
 ---
 
-## Progress Bar Behavior
+## How to Run (M2)
 
-The indexer performs an initial scan to count total `.json` files, then prints a one-line progress bar:
+### Interactive Console Search
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv
+```
 
-- `INDEX [####-----] done/total (%) | Docs indexed: ... | Flushes: ...`
+Example queries:
+```text
+search> machine learning
+search> ACM
+search> master of software engineering
+```
 
-During flush it prints a separate line, e.g.:
-- `FLUSH wrote partial_0003.tsv | terms=... | postings=...`
+### Demo Mode (Common M2 Queries)
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv --m2-demo
+```
 
-During merge it prints a periodic counter of unique terms written.
+### Non-Interactive Batch Queries
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv --queries "cristina lopes" "machine learning" "ACM"
+```
 
-This avoids ambiguity between “stuck” and “actively processing”.
+### Top-k and Ranking Controls
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv --top-k 5
+```
+
+Optional weighting (when using ranking mode):
+```bash
+python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv --title-weight 3.0 --heading-weight 2.0 --bold-weight 1.5
+```
 
 ---
 
-## Notes on Correctness and Performance
+## Progress and Logging
 
-- The design supports large corpora by ensuring the inverted index is not kept fully in RAM.
-- Partial files are sorted by term and can be merged deterministically.
-- The on-disk format is human-inspectable and easy to grade/debug.
-- For later milestones, the stored per-field term frequencies enable scoring with “important word” boosts.
+### `indexer.py`
+Shows a terminal progress bar:
+- `INDEX [####-----] done/total (%) | Docs indexed: ... | Flushes: ...`
+
+Also prints:
+- flush events (`partial_XXXX.tsv`)
+- merge progress (unique terms written)
+
+### `retrieval.py`
+Prints startup logs:
+- lexicon entries loaded (offsets only)
+- doc table size
+- ranking mode
+
+Each query prints:
+- normalized query terms
+- number of AND matches
+- elapsed time (ms)
+- top-k URLs (with scores unless `--boolean-only`)
 
 ---
 
 ## Troubleshooting
 
-### “Developer constraint not satisfied: partial offloads < 3”
-Lower `--flush-docs` or `--max-postings` and rerun, e.g.:
+### M1: “partial offloads < 3”
+Lower `--flush-docs` or `--max-postings`, then rerun:
 ```bash
 python indexer.py --corpus /path/to/ROOT --out index_out --keep-partials --flush-docs 1500
 ```
 
-### It’s slow / progress seems to update slowly
-HTML parsing and stemming are CPU-heavy. The progress bar updates every `--progress-every` files; lower this value for more frequent updates.
+### M1: Progress seems slow
+HTML parsing and stemming are CPU-heavy. Lower `--progress-every` to print updates more frequently.
 
-### JSON decode errors
-Unreadable JSON files are counted in `stats.json` under `unreadable_json_files`.
+### M1: JSON decode errors
+Unreadable JSON files are counted in `stats.json` as `unreadable_json_files`.
+
+### M2: No results for a query
+Possible causes:
+- query terms are not present after stemming/normalization,
+- AND semantics are too strict (all terms must appear),
+- index was built from a partial/debug corpus (`--max-docs`).
+
+### M2: Wrong file name in commands
+This README assumes the retrieval script is named:
+```text
+retrieval.py
+```
+
+If your file has a different name, update the commands accordingly.
 
 ---
 
 ## License / Academic Integrity
-Use this code consistent with your course’s collaboration and academic integrity policies.
+
+Use this code in accordance with your course’s collaboration and academic integrity policies.

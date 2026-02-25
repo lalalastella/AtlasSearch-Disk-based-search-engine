@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Milestone 2 (M2) Search Component for the ICS Search Engine assignment.
+
+Compatible with the M1 indexer output format previously defined:
+- final_index.tsv : one line per term
+    term<TAB>[ [doc_id, tf_total, tf_title, tf_heading, tf_bold], ... ]
+  (also supports a simpler M1 variant: [ [doc_id, tf_total], ... ])
+- doc_table.tsv   : doc_id<TAB>url
+
+Key properties:
+- Console search interface (acceptable for M2)
+- Query normalization matches spec: alphanumeric sequences + lowercase + Porter stemming
+- Supports boolean AND retrieval (minimum M2 requirement)
+- Optional tf-idf ranking with important-word boosts (title/heading/bold)
+- Does NOT load the entire inverted index into memory
+  (loads only lexicon offsets + doc table; postings are read from disk on demand)
+"""
+
+from __future__ import annotations
+
+import os
+import json
+import math
+import time
+import argparse
+from collections import OrderedDict
+from typing import Dict, List, Tuple
+
+
+# ---------- Stemming (Porter) ----------
+def get_stemmer():
+    try:
+        from nltk.stem import PorterStemmer
+    except ImportError as e:
+        raise SystemExit(
+            "Missing dependency: nltk\n"
+            "Install with: pip install nltk\n"
+            "Then rerun."
+        ) from e
+    return PorterStemmer()
+
+
+# ---------- Tokenization: alphanumeric sequences ----------
+def iter_alnum_tokens(text: str):
+    """Spec-compatible tokenizer: maximal consecutive runs where char.isalnum()."""
+    if not text:
+        return
+    buf = []
+    for ch in text:
+        if ch.isalnum():
+            buf.append(ch)
+        else:
+            if buf:
+                yield "".join(buf)
+                buf.clear()
+    if buf:
+        yield "".join(buf)
+
+
+def normalize_query(query: str, stemmer) -> List[str]:
+    """Lowercase + Porter stemming, deduplicated while preserving order."""
+    seen = set()
+    out = []
+    for raw in iter_alnum_tokens(query):
+        term = stemmer.stem(raw.lower())
+        if term and term not in seen:
+            seen.add(term)
+            out.append(term)
+    return out
+
+
+# ---------- Disk-backed final index access ----------
+class FinalIndexReader:
+    """
+    Reads postings from final_index.tsv via a lexicon of byte offsets.
+    Does NOT load the whole inverted index in memory.
+    """
+
+    def __init__(self, index_path: str, postings_cache_size: int = 64):
+        self.index_path = index_path
+        self.lexicon: Dict[str, Tuple[int, int]] = {}
+        self._cache: OrderedDict[str, List[list]] = OrderedDict()
+        self._cache_max = max(1, postings_cache_size)
+        self._build_lexicon_offsets()
+
+    def _build_lexicon_offsets(self):
+        if not os.path.exists(self.index_path):
+            raise FileNotFoundError(f"Index file not found: {self.index_path}")
+
+        t0 = time.perf_counter()
+        count = 0
+        with open(self.index_path, "rb") as f:
+            while True:
+                offset = f.tell()
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    tab_pos = line.index(b"\t")
+                    term = line[:tab_pos].decode("utf-8")
+                except Exception:
+                    continue
+                self.lexicon[term] = (offset, len(line))
+                count += 1
+
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[startup] lexicon entries loaded: {count:,} (offsets only) in {ms:.1f} ms")
+
+    def get_postings(self, term: str) -> List[list]:
+        if term in self._cache:
+            self._cache.move_to_end(term)
+            return self._cache[term]
+
+        meta = self.lexicon.get(term)
+        if meta is None:
+            return []
+        offset, byte_len = meta
+
+        with open(self.index_path, "rb") as f:
+            f.seek(offset)
+            line = f.read(byte_len)
+
+        try:
+            _, postings_json = line.decode("utf-8").rstrip("\n").split("\t", 1)
+            postings = json.loads(postings_json)
+        except Exception:
+            postings = []
+
+        self._cache[term] = postings
+        self._cache.move_to_end(term)
+        if len(self._cache) > self._cache_max:
+            self._cache.popitem(last=False)
+        return postings
+
+
+# ---------- Doc table ----------
+def load_doc_table(doc_table_path: str) -> List[str]:
+    if not os.path.exists(doc_table_path):
+        raise FileNotFoundError(f"Doc table not found: {doc_table_path}")
+
+    urls: List[str] = []
+    with open(doc_table_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            try:
+                doc_id_str, url = line.split("\t", 1)
+                doc_id = int(doc_id_str)
+            except ValueError:
+                continue
+            if doc_id >= len(urls):
+                urls.extend([""] * (doc_id - len(urls) + 1))
+            urls[doc_id] = url
+    return urls
+
+
+# ---------- Posting parsing helpers ----------
+def parse_posting(post: list):
+    """Supports [doc_id, tf] or [doc_id, tf_total, tf_title, tf_heading, tf_bold]."""
+    if not isinstance(post, list) or len(post) < 2:
+        raise ValueError("Malformed posting")
+    doc_id = int(post[0])
+    tf_total = float(post[1])
+    tf_title = float(post[2]) if len(post) > 2 else 0.0
+    tf_heading = float(post[3]) if len(post) > 3 else 0.0
+    tf_bold = float(post[4]) if len(post) > 4 else 0.0
+    return doc_id, tf_total, tf_title, tf_heading, tf_bold
+
+
+def posting_doc_ids(postings: List[list]) -> List[int]:
+    ids = []
+    for p in postings:
+        try:
+            doc_id, *_ = parse_posting(p)
+            ids.append(doc_id)
+        except Exception:
+            continue
+    # Defensive sort if malformed order is encountered
+    if len(ids) > 1 and any(ids[i] > ids[i+1] for i in range(len(ids)-1)):
+        ids.sort()
+    return ids
+
+
+# ---------- Boolean AND intersection ----------
+def intersect_sorted_docids(lists_of_docids: List[List[int]]) -> List[int]:
+    if not lists_of_docids:
+        return []
+    if len(lists_of_docids) == 1:
+        return lists_of_docids[0][:]
+
+    lists_of_docids.sort(key=len)
+    current = lists_of_docids[0]
+
+    for nxt in lists_of_docids[1:]:
+        i = 0
+        j = 0
+        merged = []
+        while i < len(current) and j < len(nxt):
+            a = current[i]
+            b = nxt[j]
+            if a == b:
+                merged.append(a)
+                i += 1
+                j += 1
+            elif a < b:
+                i += 1
+            else:
+                j += 1
+        current = merged
+        if not current:
+            break
+    return current
+
+
+# ---------- Scoring ----------
+def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_bold):
+    # tf_total already includes all regions; add only incremental boosts
+    return (
+        tf_total
+        + (w_title - 1.0) * tf_title
+        + (w_heading - 1.0) * tf_heading
+        + (w_bold - 1.0) * tf_bold
+    )
+
+
+def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
+                          w_title, w_heading, w_bold):
+    cand_set = set(candidate_doc_ids)
+    scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
+
+    for term in query_terms:
+        postings = postings_by_term.get(term, [])
+        df = len(postings)
+        if df <= 0:
+            continue
+        idf = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
+        for p in postings:
+            try:
+                doc_id, tf_total, tf_title, tf_heading, tf_bold = parse_posting(p)
+            except Exception:
+                continue
+            if doc_id not in cand_set:
+                continue
+            tfw = weighted_tf(tf_total, tf_title, tf_heading, tf_bold,
+                              w_title=w_title, w_heading=w_heading, w_bold=w_bold)
+            scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
+
+    ranked = list(scores.items())
+    ranked.sort(key=lambda x: (-x[1], x[0]))
+    return ranked
+
+
+# ---------- Search engine ----------
+class SearchEngineM2:
+    def __init__(self, index_path: str, doc_table_path: str,
+                 postings_cache_size: int = 64,
+                 w_title: float = 3.0,
+                 w_heading: float = 2.0,
+                 w_bold: float = 1.5,
+                 boolean_only: bool = False):
+        self.stemmer = get_stemmer()
+        self.index_reader = FinalIndexReader(index_path=index_path, postings_cache_size=postings_cache_size)
+        self.doc_urls = load_doc_table(doc_table_path)
+        self.n_docs = len(self.doc_urls)
+        self.w_title = w_title
+        self.w_heading = w_heading
+        self.w_bold = w_bold
+        self.boolean_only = boolean_only
+
+        print(f"[startup] doc table loaded: {self.n_docs:,} documents")
+        mode = "boolean AND only" if boolean_only else "AND + tf-idf ranking"
+        print(f"[startup] retrieval mode: {mode}")
+
+    def search(self, raw_query: str, top_k: int = 5) -> dict:
+        t0 = time.perf_counter()
+        query_terms = normalize_query(raw_query, self.stemmer)
+
+        if not query_terms:
+            return {
+                "query": raw_query,
+                "normalized_terms": [],
+                "results": [],
+                "match_count": 0,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+
+        # Read only needed postings from disk
+        postings_by_term: Dict[str, List[list]] = {}
+        for term in query_terms:
+            postings = self.index_reader.get_postings(term)
+            if not postings:
+                return {
+                    "query": raw_query,
+                    "normalized_terms": query_terms,
+                    "results": [],
+                    "match_count": 0,
+                    "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                }
+            postings_by_term[term] = postings
+
+        # Boolean AND retrieval
+        docid_lists = [posting_doc_ids(postings_by_term[t]) for t in query_terms]
+        candidate_doc_ids = intersect_sorted_docids(docid_lists)
+
+        if not candidate_doc_ids:
+            return {
+                "query": raw_query,
+                "normalized_terms": query_terms,
+                "results": [],
+                "match_count": 0,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+
+        if self.boolean_only:
+            ranked_pairs = [(doc_id, 0.0) for doc_id in candidate_doc_ids[:top_k]]
+        else:
+            ranked_pairs = score_candidates_tfidf(
+                query_terms=query_terms,
+                postings_by_term=postings_by_term,
+                candidate_doc_ids=candidate_doc_ids,
+                n_docs=self.n_docs,
+                w_title=self.w_title,
+                w_heading=self.w_heading,
+                w_bold=self.w_bold,
+            )[:top_k]
+
+        results = []
+        for doc_id, score in ranked_pairs:
+            url = self.doc_urls[doc_id] if 0 <= doc_id < len(self.doc_urls) else ""
+            results.append({"doc_id": doc_id, "url": url, "score": score})
+
+        return {
+            "query": raw_query,
+            "normalized_terms": query_terms,
+            "results": results,
+            "match_count": len(candidate_doc_ids),
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    def print_search(self, raw_query: str, top_k: int = 5):
+        out = self.search(raw_query, top_k=top_k)
+        print("\n" + "=" * 80)
+        print(f"Query: {out['query']}")
+        print(f"Normalized terms: {out['normalized_terms']}")
+        print(f"Matches (AND): {out['match_count']}")
+        print(f"Elapsed: {out['elapsed_ms']:.2f} ms")
+        print("-" * 80)
+        if not out["results"]:
+            print("(no results)")
+            return
+        for rank, r in enumerate(out["results"], start=1):
+            if self.boolean_only:
+                print(f"{rank:>2}. {r['url']}  [doc_id={r['doc_id']}]")
+            else:
+                print(f"{rank:>2}. {r['url']}  [score={r['score']:.4f}, doc_id={r['doc_id']}]")
+
+    def repl(self, top_k: int = 5):
+        print("\nEnter queries (AND semantics). Type 'exit' or press Enter on empty line to quit.")
+        while True:
+            try:
+                q = input("search> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not q or q.lower() in {"exit", "quit"}:
+                break
+            self.print_search(q, top_k=top_k)
+
+
+# ---------- CLI ----------
+def main():
+    ap = argparse.ArgumentParser(description="M2 Search Component (AND retrieval, optional tf-idf ranking)")
+    ap.add_argument("--index", required=True, help="Path to final_index.tsv from M1")
+    ap.add_argument("--docs", required=True, help="Path to doc_table.tsv from M1")
+    ap.add_argument("--top-k", type=int, default=5, help="Number of results to display (default: 5)")
+    ap.add_argument("--boolean-only", action="store_true",
+                    help="Use AND-only retrieval without tf-idf ranking (minimum M2 behavior)")
+    ap.add_argument("--cache-size", type=int, default=64,
+                    help="Small LRU cache for postings lists (does not load entire index)")
+    ap.add_argument("--title-weight", type=float, default=3.0)
+    ap.add_argument("--heading-weight", type=float, default=2.0)
+    ap.add_argument("--bold-weight", type=float, default=1.5)
+    ap.add_argument("--queries", nargs="*", default=None,
+                    help="Run these queries non-interactively and print results")
+    ap.add_argument("--m2-demo", action="store_true",
+                    help="Run the four milestone-2 suggested queries and print top-5 URLs")
+    args = ap.parse_args()
+
+    engine = SearchEngineM2(
+        index_path=args.index,
+        doc_table_path=args.docs,
+        postings_cache_size=args.cache_size,
+        w_title=args.title_weight,
+        w_heading=args.heading_weight,
+        w_bold=args.bold_weight,
+        boolean_only=args.boolean_only,
+    )
+
+    demo_queries = [
+        "cristina lopes",
+        "machine learning",
+        "ACM",
+        "master of software engineering",
+    ]
+
+    if args.m2_demo:
+        for q in demo_queries:
+            engine.print_search(q, top_k=args.top_k)
+        return
+
+    if args.queries is not None and len(args.queries) > 0:
+        for q in args.queries:
+            engine.print_search(q, top_k=args.top_k)
+        return
+
+    # Interactive console interface (acceptable for M2)
+    engine.repl(top_k=args.top_k)
+
+
+if __name__ == "__main__":
+    main()
