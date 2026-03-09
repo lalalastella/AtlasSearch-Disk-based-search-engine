@@ -254,13 +254,12 @@ def index_corpus(
     doc_table_path = os.path.join(out_dir, "doc_table.tsv")
     stats_path = os.path.join(out_dir, "stats.json")
 
-    # Collect files for accurate progress percentage
     json_paths = collect_json_paths(corpus_root)
     total_files = len(json_paths)
     if total_files == 0:
         raise SystemExit(f"No .json files found under: {corpus_root}")
 
-    block_index = {}  # term -> list[posting]
+    block_index = {}
     partial_paths = []
 
     doc_id = 0
@@ -269,21 +268,29 @@ def index_corpus(
     flush_count = 0
     unreadable_json = 0
     skipped_no_url = 0
+    
+    # NEW: Counters for duplicates
+    skipped_exact = 0
+    skipped_near = 0
 
+    import math
+    import time
+    import hashlib
     t0 = time.time()
 
-    # write doc_table incrementally
+    # NEW: Sets to track duplicate hashes
+    exact_hashes = set()
+    near_hashes = set()
+
     doc_table_f = open(doc_table_path, "w", encoding="utf-8")
     try:
         done_files = 0
         for path in json_paths:
             done_files += 1
 
-            # optional: limit docs for debugging (limit by indexed docs, not files)
             if max_docs is not None and doc_id >= max_docs:
                 break
 
-            # Progress update (indexing stage)
             if done_files == 1 or (done_files % progress_every == 0) or (done_files == total_files):
                 print_progress(done_files, total_files, doc_id, flush_count, stage="index", force_newline=False)
 
@@ -299,36 +306,49 @@ def index_corpus(
                 skipped_no_url += 1
                 continue
 
-            url = urldefrag(url)[0]  # ignore fragment if present
+            url = urldefrag(url)[0]
             content = obj.get("content", "")
 
-            # assign doc_id
-            current_id = doc_id
-            doc_id += 1
+            # EXACT DUPLICATE DETECTION 
+            content_bytes = content.encode('utf-8', errors='ignore')
+            exact_hash = hashlib.md5(content_bytes).hexdigest()
+            if exact_hash in exact_hashes:
+                skipped_exact += 1
+                continue
+            exact_hashes.add(exact_hash)
 
-            # doc table
-            doc_table_f.write(str(current_id))
-            doc_table_f.write("\t")
-            doc_table_f.write(url)
-            doc_table_f.write("\n")
-
-            # extract fields
             title_text, heading_text, bold_text, all_text = extract_text_fields(content)
 
-            # counts
             tf_total = count_terms(all_text, stemmer)
             tf_title = count_terms(title_text, stemmer)
             tf_heading = count_terms(heading_text, stemmer)
             tf_bold = count_terms(bold_text, stemmer)
 
-            #Calculate Document L2 Norm (Length)
+            # NEAR DUPLICATE DETECTION
+            # Filter out bigrams so the fingerprint is stable
+            unigrams = {k: v for k, v in tf_total.items() if " " not in k}
+            # Sort by highest frequency, take top 50 words
+            top_50_terms = sorted(unigrams.items(), key=lambda x: (-x[1], x[0]))[:50]
+            # Alphabetize the words to create a consistent string fingerprint
+            fingerprint_str = ",".join(sorted([term for term, freq in top_50_terms]))
+            near_hash = hashlib.md5(fingerprint_str.encode('utf-8')).hexdigest()
+            
+            # If the page doesn't have enough words, ignore near dup check 
+            if len(unigrams) > 10:
+                if near_hash in near_hashes:
+                    skipped_near += 1
+                    continue
+                near_hashes.add(near_hash)
+
+            current_id = doc_id
+            doc_id += 1
+
             doc_length_sq = 0.0
             for term, c_total in tf_total.items():
                 w_tf = 1.0 + math.log(c_total)
                 doc_length_sq += (w_tf * w_tf)
             doc_length = math.sqrt(doc_length_sq)
 
-            # doc table (length as the 3rd column)
             doc_table_f.write(str(current_id))
             doc_table_f.write("\t")
             doc_table_f.write(url)
@@ -336,7 +356,6 @@ def index_corpus(
             doc_table_f.write(f"{doc_length:.6f}")
             doc_table_f.write("\n")
 
-            # update block index (one posting per term per doc)
             for term, c_total in tf_total.items():
                 posting = [
                     current_id,
@@ -355,29 +374,24 @@ def index_corpus(
 
             docs_since_flush += 1
 
-            # flush conditions
             if docs_since_flush >= flush_docs or approx_postings >= max_postings:
                 flush_count += 1
                 partial_path = os.path.join(partial_dir, f"partial_{flush_count:04d}.tsv")
                 term_ct, post_ct = write_partial_index(block_index, partial_path)
                 partial_paths.append(partial_path)
 
-                # flush log (new line so it doesn't overwrite the progress line)
                 print_progress(done_files, total_files, doc_id, flush_count, stage="index", force_newline=True)
                 print(
                     f"FLUSH wrote {os.path.basename(partial_path)} | terms={term_ct:,} | postings={post_ct:,}",
                     flush=True
                 )
 
-                # reset
                 block_index.clear()
                 docs_since_flush = 0
                 approx_postings = 0
 
-        # finalize progress line
         print_progress(min(done_files, total_files), total_files, doc_id, flush_count, stage="index", force_newline=True)
 
-        # flush remaining
         if block_index:
             flush_count += 1
             partial_path = os.path.join(partial_dir, f"partial_{flush_count:04d}.tsv")
@@ -393,22 +407,18 @@ def index_corpus(
     finally:
         doc_table_f.close()
 
-    # enforce developer constraint: at least 3 offloads
     if flush_count < 3:
         raise SystemExit(
             f"Developer constraint not satisfied: partial offloads = {flush_count} (< 3).\n"
             f"Lower --flush-docs or --max-postings and rerun."
         )
 
-    # merge
     print("\nStarting k-way merge of partial indexes...", flush=True)
     
-    # (Merge stage progress is printed by kway_merge_partials every merge_progress_every unique terms.)
     offsets_path = os.path.join(out_dir, "term_offsets.json")
     unique_tokens = kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000)
     print(f"\nMERGE done. unique_terms={unique_tokens:,}", flush=True)
 
-    # stats (disk size in KB: final artifacts only)
     def file_size(path_):
         return os.path.getsize(path_) if os.path.exists(path_) else 0
 
@@ -423,6 +433,8 @@ def index_corpus(
         "elapsed_seconds": round(elapsed, 2),
         "unreadable_json_files": unreadable_json,
         "skipped_no_url": skipped_no_url,
+        "skipped_exact_duplicates": skipped_exact,
+        "skipped_near_duplicates": skipped_near,
         "paths": {
             "doc_table": doc_table_path,
             "final_index": final_index_path,
@@ -430,7 +442,6 @@ def index_corpus(
         }
     }
 
-    # include stats.json size in the reported index size
     with open(stats_path, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
 
@@ -440,7 +451,6 @@ def index_corpus(
     with open(stats_path, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
 
-    # optionally remove partials
     if not keep_partials:
         for p in partial_paths:
             try:
