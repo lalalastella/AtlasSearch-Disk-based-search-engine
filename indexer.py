@@ -289,6 +289,25 @@ def index_corpus(
     if total_files == 0:
         raise SystemExit("No files found")
 
+    print("Starting Pass 1 to extract anchor words...")
+    anchor_map = {}
+    for path in json_paths:
+        try:
+            with open(path, "r", encoding="utf8") as f:
+                obj = json.load(f)
+            base_url = urldefrag(obj.get("url", ""))[0]
+            content = obj.get("content", "")
+            
+            for match in re.finditer(r'<a\s+(?:[^>]*?\s+)?href=[\'"]([^\'" >]+)[\'"][^>]*>(.*?)</a>', content, re.IGNORECASE | re.DOTALL):
+                link = urldefrag(urljoin(base_url, match.group(1)))[0]
+                anchor_text = re.sub(r'<[^>]+>', ' ', match.group(2))
+                if link not in anchor_map:
+                    anchor_map[link] = []
+                anchor_map[link].append(anchor_text.strip())
+        except Exception:
+            continue
+    print("Pass 1 complete.")
+
     block_index = {}
     partial_paths = []
 
@@ -342,6 +361,11 @@ def index_corpus(
         exact_hashes.add(exact_hash)
 
         title_text, heading_text, bold_text, all_text = extract_text_fields(content)
+
+        target_anchors = " ".join(anchor_map.get(url, []))
+        if target_anchors:
+            all_text = all_text + " " + target_anchors
+            bold_text = bold_text + " " + target_anchors
 
         term_positions = get_terms_and_positions(all_text, stemmer)
         tf_title = count_terms(title_text, stemmer)
@@ -478,7 +502,7 @@ def index_corpus(
             os.rmdir(partial_dir)
         except OSError:
             pass
-
+            
 def main():
     ap = argparse.ArgumentParser(description="M1 Indexer (Developer) - progress bar + partial offload + merge")
     ap.add_argument("--corpus", required=True, help="Root directory containing domain folders with .json pages")
