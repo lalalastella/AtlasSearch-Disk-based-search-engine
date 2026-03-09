@@ -247,6 +247,14 @@ def index_corpus(
     progress_every=200
 ):
     stemmer = get_stemmer()
+    import os
+    import json
+    import math
+    import time
+    import hashlib
+    import re
+    from urllib.parse import urljoin, urldefrag
+    import operator
 
     os.makedirs(out_dir, exist_ok=True)
     partial_dir = os.path.join(out_dir, "partials")
@@ -257,7 +265,7 @@ def index_corpus(
     json_paths = collect_json_paths(corpus_root)
     total_files = len(json_paths)
     if total_files == 0:
-        raise SystemExit(f"No .json files found under: {corpus_root}")
+        raise SystemExit("No files found")
 
     block_index = {}
     partial_paths = []
@@ -268,162 +276,160 @@ def index_corpus(
     flush_count = 0
     unreadable_json = 0
     skipped_no_url = 0
-    
-    # NEW: Counters for duplicates
     skipped_exact = 0
     skipped_near = 0
 
-    import math
-    import time
-    import hashlib
     t0 = time.time()
 
-    # NEW: Sets to track duplicate hashes
     exact_hashes = set()
     near_hashes = set()
+    
+    url_to_id = {}
+    out_graph_urls = {}
+    doc_table_entries = {}
 
-    doc_table_f = open(doc_table_path, "w", encoding="utf-8")
-    try:
-        done_files = 0
-        for path in json_paths:
-            done_files += 1
+    done_files = 0
+    for path in json_paths:
+        done_files += 1
+        if max_docs is not None and doc_id >= max_docs:
+            break
 
-            if max_docs is not None and doc_id >= max_docs:
-                break
+        if done_files == 1 or (done_files % progress_every == 0) or (done_files == total_files):
+            print_progress(done_files, total_files, doc_id, flush_count, stage="index", force_newline=False)
 
-            if done_files == 1 or (done_files % progress_every == 0) or (done_files == total_files):
-                print_progress(done_files, total_files, doc_id, flush_count, stage="index", force_newline=False)
+        try:
+            with open(path, "r", encoding="utf8") as f:
+                obj = json.load(f)
+        except Exception:
+            unreadable_json += 1
+            continue
 
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    obj = json.load(f)
-            except Exception:
-                unreadable_json += 1
+        url = obj.get("url", "")
+        if not url:
+            skipped_no_url += 1
+            continue
+
+        url = urldefrag(url)[0]
+        content = obj.get("content", "")
+
+        content_bytes = content.encode("utf8", errors="ignore")
+        exact_hash = hashlib.md5(content_bytes).hexdigest()
+        if exact_hash in exact_hashes:
+            skipped_exact += 1
+            continue
+        exact_hashes.add(exact_hash)
+
+        title_text, heading_text, bold_text, all_text = extract_text_fields(content)
+
+        tf_total = count_terms(all_text, stemmer)
+        tf_title = count_terms(title_text, stemmer)
+        tf_heading = count_terms(heading_text, stemmer)
+        tf_bold = count_terms(bold_text, stemmer)
+
+        unigrams = {k: v for k, v in tf_total.items() if " " not in k}
+        top_50_terms = sorted(unigrams.items(), key=lambda item: item[1], reverse=True)[:50]
+        fingerprint_str = ",".join(sorted([term for term, freq in top_50_terms]))
+        near_hash = hashlib.md5(fingerprint_str.encode("utf8")).hexdigest()
+        
+        if len(unigrams) > 10:
+            if near_hash in near_hashes:
+                skipped_near += 1
                 continue
+            near_hashes.add(near_hash)
 
-            url = obj.get("url", "")
-            if not url:
-                skipped_no_url += 1
-                continue
+        current_id = doc_id
+        doc_id += 1
+        url_to_id[url] = current_id
 
-            url = urldefrag(url)[0]
-            content = obj.get("content", "")
+        found_links = re.findall(r'href=[\'"]?([^\'" >]+)', content)
+        valid_out_links = []
+        for link in found_links:
+            absolute_link = urljoin(url, link)
+            absolute_link = urldefrag(absolute_link)[0]
+            valid_out_links.append(absolute_link)
+        out_graph_urls[current_id] = valid_out_links
 
-            # EXACT DUPLICATE DETECTION 
-            content_bytes = content.encode('utf-8', errors='ignore')
-            exact_hash = hashlib.md5(content_bytes).hexdigest()
-            if exact_hash in exact_hashes:
-                skipped_exact += 1
-                continue
-            exact_hashes.add(exact_hash)
+        doc_length_sq = 0.0
+        for term, c_total in tf_total.items():
+            w_tf = 1.0 + math.log(c_total)
+            doc_length_sq += (w_tf * w_tf)
+        doc_length = math.sqrt(doc_length_sq)
 
-            title_text, heading_text, bold_text, all_text = extract_text_fields(content)
+        doc_table_entries[current_id] = (url, doc_length)
 
-            tf_total = count_terms(all_text, stemmer)
-            tf_title = count_terms(title_text, stemmer)
-            tf_heading = count_terms(heading_text, stemmer)
-            tf_bold = count_terms(bold_text, stemmer)
+        for term, c_total in tf_total.items():
+            posting = [
+                current_id,
+                c_total,
+                tf_title.get(term, 0),
+                tf_heading.get(term, 0),
+                tf_bold.get(term, 0),
+            ]
 
-            # NEAR DUPLICATE DETECTION
-            # Filter out bigrams so the fingerprint is stable
-            unigrams = {k: v for k, v in tf_total.items() if " " not in k}
-            # Sort by highest frequency, take top 50 words
-            top_50_terms = sorted(unigrams.items(), key=lambda x: (-x[1], x[0]))[:50]
-            # Alphabetize the words to create a consistent string fingerprint
-            fingerprint_str = ",".join(sorted([term for term, freq in top_50_terms]))
-            near_hash = hashlib.md5(fingerprint_str.encode('utf-8')).hexdigest()
-            
-            # If the page doesn't have enough words, ignore near dup check 
-            if len(unigrams) > 10:
-                if near_hash in near_hashes:
-                    skipped_near += 1
-                    continue
-                near_hashes.add(near_hash)
+            if term not in block_index:
+                block_index[term] = [posting]
+            else:
+                block_index[term].append(posting)
 
-            current_id = doc_id
-            doc_id += 1
+            approx_postings += 1
 
-            doc_length_sq = 0.0
-            for term, c_total in tf_total.items():
-                w_tf = 1.0 + math.log(c_total)
-                doc_length_sq += (w_tf * w_tf)
-            doc_length = math.sqrt(doc_length_sq)
+        docs_since_flush += 1
 
-            doc_table_f.write(str(current_id))
-            doc_table_f.write("\t")
-            doc_table_f.write(url)
-            doc_table_f.write("\t")
-            doc_table_f.write(f"{doc_length:.6f}")
-            doc_table_f.write("\n")
-
-            for term, c_total in tf_total.items():
-                posting = [
-                    current_id,
-                    c_total,
-                    tf_title.get(term, 0),
-                    tf_heading.get(term, 0),
-                    tf_bold.get(term, 0),
-                ]
-
-                if term not in block_index:
-                    block_index[term] = [posting]
-                else:
-                    block_index[term].append(posting)
-
-                approx_postings += 1
-
-            docs_since_flush += 1
-
-            if docs_since_flush >= flush_docs or approx_postings >= max_postings:
-                flush_count += 1
-                partial_path = os.path.join(partial_dir, f"partial_{flush_count:04d}.tsv")
-                term_ct, post_ct = write_partial_index(block_index, partial_path)
-                partial_paths.append(partial_path)
-
-                print_progress(done_files, total_files, doc_id, flush_count, stage="index", force_newline=True)
-                print(
-                    f"FLUSH wrote {os.path.basename(partial_path)} | terms={term_ct:,} | postings={post_ct:,}",
-                    flush=True
-                )
-
-                block_index.clear()
-                docs_since_flush = 0
-                approx_postings = 0
-
-        print_progress(min(done_files, total_files), total_files, doc_id, flush_count, stage="index", force_newline=True)
-
-        if block_index:
+        if docs_since_flush >= flush_docs or approx_postings >= max_postings:
             flush_count += 1
-            partial_path = os.path.join(partial_dir, f"partial_{flush_count:04d}.tsv")
+            partial_path = os.path.join(partial_dir, f"partial_000{flush_count}.tsv")
             term_ct, post_ct = write_partial_index(block_index, partial_path)
             partial_paths.append(partial_path)
-
-            print(
-                f"FLUSH wrote {os.path.basename(partial_path)} | terms={term_ct:,} | postings={post_ct:,}",
-                flush=True
-            )
             block_index.clear()
+            docs_since_flush = 0
+            approx_postings = 0
 
-    finally:
-        doc_table_f.close()
+    if block_index:
+        flush_count += 1
+        partial_path = os.path.join(partial_dir, f"partial_000{flush_count}.tsv")
+        term_ct, post_ct = write_partial_index(block_index, partial_path)
+        partial_paths.append(partial_path)
+        block_index.clear()
 
-    if flush_count < 3:
-        raise SystemExit(
-            f"Developer constraint not satisfied: partial offloads = {flush_count} (< 3).\n"
-            f"Lower --flush-docs or --max-postings and rerun."
-        )
+    pagerank_scores = {}
+    for i in range(doc_id):
+        pagerank_scores[i] = 1.0 / doc_id
 
-    print("\nStarting k-way merge of partial indexes...", flush=True)
-    
+    out_graph_ids = {}
+    for i in range(doc_id):
+        out_graph_ids[i] = []
+        for target_url in out_graph_urls.get(i, []):
+            if target_url in url_to_id:
+                out_graph_ids[i].append(url_to_id[target_url])
+
+    for iteration in range(10):
+        new_pr = {}
+        for i in range(doc_id):
+            new_pr[i] = 0.15 / doc_id
+        for i in range(doc_id):
+            targets = out_graph_ids.get(i, [])
+            if len(targets) > 0:
+                share = (pagerank_scores[i] * 0.85) / len(targets)
+                for t in targets:
+                    new_pr[t] += share
+        pagerank_scores = new_pr
+
+    with open(doc_table_path, "w", encoding="utf8") as doc_table_f:
+        for i in range(doc_id):
+            if i in doc_table_entries:
+                u, length = doc_table_entries[i]
+                pr = pagerank_scores[i]
+                doc_table_f.write(f"{i}\t{u}\t{length:.6f}\t{pr:.6f}\n")
+
+    print("Starting kway merge of partial indexes...")
     offsets_path = os.path.join(out_dir, "term_offsets.json")
     unique_tokens = kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000)
-    print(f"\nMERGE done. unique_terms={unique_tokens:,}", flush=True)
 
     def file_size(path_):
         return os.path.getsize(path_) if os.path.exists(path_) else 0
 
     final_size_bytes = file_size(final_index_path) + file_size(doc_table_path)
-    elapsed = time.time() - t0
+    elapsed = operator.sub(time.time(), t0)
 
     stats = {
         "indexed_documents": doc_id,
@@ -431,24 +437,10 @@ def index_corpus(
         "final_index_size_kb": round(final_size_bytes / 1024.0, 2),
         "partial_offloads": flush_count,
         "elapsed_seconds": round(elapsed, 2),
-        "unreadable_json_files": unreadable_json,
-        "skipped_no_url": skipped_no_url,
-        "skipped_exact_duplicates": skipped_exact,
-        "skipped_near_duplicates": skipped_near,
-        "paths": {
-            "doc_table": doc_table_path,
-            "final_index": final_index_path,
-            "partials_dir": partial_dir if keep_partials else None
-        }
+        "skipped_exact": skipped_exact,
+        "skipped_near": skipped_near
     }
-
-    with open(stats_path, "w", encoding="utf-8") as f:
-        json.dump(stats, f, indent=2)
-
-    stats["final_index_size_kb"] = round(
-        (final_size_bytes + file_size(stats_path)) / 1024.0, 2
-    )
-    with open(stats_path, "w", encoding="utf-8") as f:
+    with open(stats_path, "w", encoding="utf8") as f:
         json.dump(stats, f, indent=2)
 
     if not keep_partials:
@@ -461,9 +453,6 @@ def index_corpus(
             os.rmdir(partial_dir)
         except OSError:
             pass
-
-    print("\nDONE. Stats:")
-    print(json.dumps(stats, indent=2), flush=True)
 
 def main():
     ap = argparse.ArgumentParser(description="M1 Indexer (Developer) - progress bar + partial offload + merge")

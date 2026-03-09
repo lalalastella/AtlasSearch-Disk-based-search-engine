@@ -149,13 +149,15 @@ class FinalIndexReader:
 
 
 # ---------- Doc table ----------
-def load_doc_table(doc_table_path: str) -> Tuple[List[str], List[float]]:
+def load_doc_table(doc_table_path: str):
+    import os
     if not os.path.exists(doc_table_path):
-        raise FileNotFoundError(f"Doc table not found: {doc_table_path}")
+        raise FileNotFoundError("Doc table not found")
 
-    urls: List[str] = []
-    lengths: List[float] = []
-    with open(doc_table_path, "r", encoding="utf-8") as f:
+    urls = []
+    lengths = []
+    pageranks = []
+    with open(doc_table_path, "r", encoding="utf8") as f:
         for line in f:
             line = line.rstrip("\n")
             if not line:
@@ -164,18 +166,21 @@ def load_doc_table(doc_table_path: str) -> Tuple[List[str], List[float]]:
                 parts = line.split("\t")
                 doc_id = int(parts[0])
                 url = parts[1]
-                # Default to 1.0 if the length column is missing
                 length = float(parts[2]) if len(parts) > 2 else 1.0
+                pr = float(parts[3]) if len(parts) > 3 else 1.0
             except ValueError:
                 continue
             
-            if doc_id >= len(urls):
-                urls.extend([""] * (doc_id - len(urls) + 1))
-                lengths.extend([1.0] * (doc_id - len(lengths) + 1))
+            while doc_id >= len(urls):
+                urls.append("")
+                lengths.append(1.0)
+                pageranks.append(1.0)
+            
             urls[doc_id] = url
             lengths[doc_id] = length
+            pageranks[doc_id] = pr
             
-    return urls, lengths
+    return urls, lengths, pageranks
 
 
 # ---------- Posting parsing helpers ----------
@@ -247,7 +252,7 @@ def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_b
     )
 
 def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
-                          w_title, w_heading, w_bold, doc_lengths):
+                          w_title, w_heading, w_bold, doc_lengths, pagerank_scores):
     cand_set = set(candidate_doc_ids)
     scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
 
@@ -272,9 +277,11 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     for doc_id in scores:
         if doc_lengths[doc_id] > 0:
             scores[doc_id] /= doc_lengths[doc_id]
+        scores[doc_id] *= pagerank_scores[doc_id]
 
     ranked = list(scores.items())
-    ranked.sort(key=lambda x: (-x[1], x[0]))
+    ranked.sort(key=lambda item: item[0])
+    ranked.sort(key=lambda item: item[1], reverse=True)
     return ranked
 
 
@@ -288,7 +295,7 @@ class SearchEngineM2:
                  boolean_only: bool = False):
         self.stemmer = get_stemmer()
         self.index_reader = FinalIndexReader(index_path=index_path, postings_cache_size=postings_cache_size)
-        self.doc_urls, self.doc_lengths = load_doc_table(doc_table_path)
+        self.doc_urls, self.doc_lengths, self.doc_pageranks = load_doc_table(doc_table_path)
         self.n_docs = len(self.doc_urls)
         self.w_title = w_title
         self.w_heading = w_heading
@@ -296,23 +303,26 @@ class SearchEngineM2:
         self.boolean_only = boolean_only
 
         print(f"[startup] doc table loaded: {self.n_docs:,} documents")
-        mode = "boolean AND only" if boolean_only else "AND + tf-idf ranking"
+        mode = "boolean AND only" if boolean_only else "AND + tf idf ranking"
         print(f"[startup] retrieval mode: {mode}")
 
     def search(self, raw_query: str, top_k: int = 5) -> dict:
+        import operator
         import time
+        from typing import Dict, List
         t0 = time.perf_counter()
         
         unigrams, bigrams = normalize_query(raw_query, self.stemmer)
         all_query_terms = unigrams + bigrams
 
         if not unigrams:
+            elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
             return {
                 "query": raw_query,
                 "normalized_terms": [],
                 "results": [],
                 "match_count": 0,
-                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                "elapsed_ms": elapsed_ms,
             }
 
         postings_by_term: Dict[str, List[list]] = {}
@@ -320,12 +330,13 @@ class SearchEngineM2:
         for term in unigrams:
             postings = self.index_reader.get_postings(term)
             if not postings:
+                elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
                 return {
                     "query": raw_query,
                     "normalized_terms": all_query_terms,
                     "results": [],
                     "match_count": 0,
-                    "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                    "elapsed_ms": elapsed_ms,
                 }
             postings_by_term[term] = postings
 
@@ -338,12 +349,13 @@ class SearchEngineM2:
         candidate_doc_ids = intersect_sorted_docids(docid_lists)
 
         if not candidate_doc_ids:
+            elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
             return {
                 "query": raw_query,
                 "normalized_terms": all_query_terms,
                 "results": [],
                 "match_count": 0,
-                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                "elapsed_ms": elapsed_ms,
             }
 
         if self.boolean_only:
@@ -359,7 +371,8 @@ class SearchEngineM2:
                 w_title=self.w_title,
                 w_heading=self.w_heading,
                 w_bold=self.w_bold,
-                doc_lengths=self.doc_lengths
+                doc_lengths=self.doc_lengths,
+                pagerank_scores=self.doc_pageranks
             )[:top_k]
 
         results = []
@@ -367,12 +380,13 @@ class SearchEngineM2:
             url = self.doc_urls[doc_id] if 0 <= doc_id < len(self.doc_urls) else ""
             results.append({"doc_id": doc_id, "url": url, "score": score})
 
+        elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
         return {
             "query": raw_query,
             "normalized_terms": all_query_terms,
             "results": results,
             "match_count": len(candidate_doc_ids),
-            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+            "elapsed_ms": elapsed_ms,
         }
 
     def print_search(self, raw_query: str, top_k: int = 5):
