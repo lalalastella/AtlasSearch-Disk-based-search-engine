@@ -7,6 +7,7 @@ import json
 import time
 import heapq
 import argparse
+import math
 from urllib.parse import urldefrag
 
 # ---------- Stemming (Porter) ----------
@@ -78,16 +79,22 @@ def iter_alnum_tokens(text: str):
         yield "".join(buf)
 
 def count_terms(text: str, stemmer):
-    """
-    Returns dict(term -> count) after lowercase + Porter stemming.
-    """
     counts = {}
+    tokens = []
+    
     for raw in iter_alnum_tokens(text):
         term = raw.lower()
         term = stemmer.stem(term)
-        if not term:
-            continue
+        if term:
+            tokens.append(term)
+            
+    for term in tokens:
         counts[term] = counts.get(term, 0) + 1
+        
+    for i in range(len(tokens) - 1):
+        bigram = f"{tokens[i]} {tokens[i+1]}"
+        counts[bigram] = counts.get(bigram, 0) + 1
+        
     return counts
 
 # ---------- Progress display ----------

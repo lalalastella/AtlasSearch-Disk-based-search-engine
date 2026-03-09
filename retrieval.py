@@ -59,16 +59,29 @@ def iter_alnum_tokens(text: str):
         yield "".join(buf)
 
 
-def normalize_query(query: str, stemmer) -> List[str]:
-    """Lowercase + Porter stemming, deduplicated while preserving order."""
-    seen = set()
-    out = []
+def normalize_query(query: str, stemmer) -> Tuple[List[str], List[str]]:
+    tokens = []
     for raw in iter_alnum_tokens(query):
         term = stemmer.stem(raw.lower())
-        if term and term not in seen:
-            seen.add(term)
-            out.append(term)
-    return out
+        if term:
+            tokens.append(term)
+            
+    seen_uni = set()
+    unigrams = []
+    for t in tokens:
+        if t not in seen_uni:
+            seen_uni.add(t)
+            unigrams.append(t)
+            
+    seen_bi = set()
+    bigrams = []
+    for i in range(len(tokens) - 1):
+        bi = f"{tokens[i]} {tokens[i+1]}"
+        if bi not in seen_bi:
+            seen_bi.add(bi)
+            bigrams.append(bi)
+            
+    return unigrams, bigrams
 
 
 # ---------- Disk-backed final index access ----------
@@ -233,12 +246,12 @@ def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_b
         + (w_bold - 1.0) * tf_bold
     )
 
-
 def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
-                          w_title, w_heading, w_bold):
+                          w_title, w_heading, w_bold, doc_lengths):
     cand_set = set(candidate_doc_ids)
     scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
 
+    import math
     for term in query_terms:
         postings = postings_by_term.get(term, [])
         df = len(postings)
@@ -287,10 +300,13 @@ class SearchEngineM2:
         print(f"[startup] retrieval mode: {mode}")
 
     def search(self, raw_query: str, top_k: int = 5) -> dict:
+        import time
         t0 = time.perf_counter()
-        query_terms = normalize_query(raw_query, self.stemmer)
+        
+        unigrams, bigrams = normalize_query(raw_query, self.stemmer)
+        all_query_terms = unigrams + bigrams
 
-        if not query_terms:
+        if not unigrams:
             return {
                 "query": raw_query,
                 "normalized_terms": [],
@@ -299,28 +315,32 @@ class SearchEngineM2:
                 "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
             }
 
-        # Read only needed postings from disk
         postings_by_term: Dict[str, List[list]] = {}
-        for term in query_terms:
+        
+        for term in unigrams:
             postings = self.index_reader.get_postings(term)
             if not postings:
                 return {
                     "query": raw_query,
-                    "normalized_terms": query_terms,
+                    "normalized_terms": all_query_terms,
                     "results": [],
                     "match_count": 0,
                     "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
                 }
             postings_by_term[term] = postings
 
-        # Boolean AND retrieval
-        docid_lists = [posting_doc_ids(postings_by_term[t]) for t in query_terms]
+        for term in bigrams:
+            postings = self.index_reader.get_postings(term)
+            if postings:
+                postings_by_term[term] = postings
+
+        docid_lists = [posting_doc_ids(postings_by_term[t]) for t in unigrams]
         candidate_doc_ids = intersect_sorted_docids(docid_lists)
 
         if not candidate_doc_ids:
             return {
                 "query": raw_query,
-                "normalized_terms": query_terms,
+                "normalized_terms": all_query_terms,
                 "results": [],
                 "match_count": 0,
                 "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
@@ -329,15 +349,17 @@ class SearchEngineM2:
         if self.boolean_only:
             ranked_pairs = [(doc_id, 0.0) for doc_id in candidate_doc_ids[:top_k]]
         else:
+            scoring_terms = [t for t in all_query_terms if t in postings_by_term]
+            
             ranked_pairs = score_candidates_tfidf(
-                query_terms=query_terms,
+                query_terms=scoring_terms,
                 postings_by_term=postings_by_term,
                 candidate_doc_ids=candidate_doc_ids,
                 n_docs=self.n_docs,
                 w_title=self.w_title,
                 w_heading=self.w_heading,
                 w_bold=self.w_bold,
-                doc_lengths=self.doc_lengths # added pass length
+                doc_lengths=self.doc_lengths
             )[:top_k]
 
         results = []
@@ -347,7 +369,7 @@ class SearchEngineM2:
 
         return {
             "query": raw_query,
-            "normalized_terms": query_terms,
+            "normalized_terms": all_query_terms,
             "results": results,
             "match_count": len(candidate_doc_ids),
             "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
