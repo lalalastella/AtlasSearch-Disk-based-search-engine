@@ -255,6 +255,7 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
                           w_title, w_heading, w_bold, doc_lengths, pagerank_scores):
     cand_set = set(candidate_doc_ids)
     scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
+    doc_term_positions = {doc_id: {} for doc_id in candidate_doc_ids}
 
     import math
     for term in query_terms:
@@ -265,11 +266,20 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
         idf = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
         for p in postings:
             try:
-                doc_id, tf_total, tf_title, tf_heading, tf_bold = parse_posting(p)
+                doc_id = p[0]
+                tf_total = p[1]
+                tf_title = p[2]
+                tf_heading = p[3]
+                tf_bold = p[4]
+                positions = p[5] if len(p) > 5 else []
             except Exception:
                 continue
+                
             if doc_id not in cand_set:
                 continue
+                
+            doc_term_positions[doc_id][term] = positions
+            
             tfw = weighted_tf(tf_total, tf_title, tf_heading, tf_bold,
                               w_title=w_title, w_heading=w_heading, w_bold=w_bold)
             scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
@@ -277,6 +287,27 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     for doc_id in scores:
         if doc_lengths[doc_id] > 0:
             scores[doc_id] /= doc_lengths[doc_id]
+            
+        unigrams = [t for t in query_terms if " " not in t and t in doc_term_positions[doc_id]]
+        if len(unigrams) > 1:
+            min_dist = float('inf')
+            for i in range(len(unigrams)):
+                for j in range(i + 1, len(unigrams)):
+                    pos1 = doc_term_positions[doc_id][unigrams[i]]
+                    pos2 = doc_term_positions[doc_id][unigrams[j]]
+                    for p1 in pos1:
+                        for p2 in pos2:
+                            dist = abs(p1 - p2)
+                            if dist < min_dist:
+                                min_dist = dist
+            
+            if min_dist == 1:
+                scores[doc_id] *= 1.5
+            elif min_dist <= 3:
+                scores[doc_id] *= 1.2
+            elif min_dist <= 10:
+                scores[doc_id] *= 1.1
+
         scores[doc_id] *= pagerank_scores[doc_id]
 
     ranked = list(scores.items())

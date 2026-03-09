@@ -97,6 +97,28 @@ def count_terms(text: str, stemmer):
         
     return counts
 
+# word position for proximity
+def get_terms_and_positions(text: str, stemmer):
+    positions = {}
+    tokens = []
+    for raw in iter_alnum_tokens(text):
+        term = stemmer.stem(raw.lower())
+        if term:
+            tokens.append(term)
+            
+    for i, term in enumerate(tokens):
+        if term not in positions:
+            positions[term] = []
+        positions[term].append(i)
+        
+    for i in range(len(tokens) - 1):
+        bigram = f"{tokens[i]} {tokens[i+1]}"
+        if bigram not in positions:
+            positions[bigram] = []
+        positions[bigram].append(i)
+        
+    return positions
+
 # ---------- Progress display ----------
 def render_progress_bar(done, total, width=32):
     if total <= 0:
@@ -321,12 +343,12 @@ def index_corpus(
 
         title_text, heading_text, bold_text, all_text = extract_text_fields(content)
 
-        tf_total = count_terms(all_text, stemmer)
+        term_positions = get_terms_and_positions(all_text, stemmer)
         tf_title = count_terms(title_text, stemmer)
         tf_heading = count_terms(heading_text, stemmer)
         tf_bold = count_terms(bold_text, stemmer)
 
-        unigrams = {k: v for k, v in tf_total.items() if " " not in k}
+        unigrams = {k: len(v) for k, v in term_positions.items() if " " not in k}
         top_50_terms = sorted(unigrams.items(), key=lambda item: item[1], reverse=True)[:50]
         fingerprint_str = ",".join(sorted([term for term, freq in top_50_terms]))
         near_hash = hashlib.md5(fingerprint_str.encode("utf8")).hexdigest()
@@ -350,20 +372,23 @@ def index_corpus(
         out_graph_urls[current_id] = valid_out_links
 
         doc_length_sq = 0.0
-        for term, c_total in tf_total.items():
+        for term, pos_list in term_positions.items():
+            c_total = len(pos_list)
             w_tf = 1.0 + math.log(c_total)
             doc_length_sq += (w_tf * w_tf)
         doc_length = math.sqrt(doc_length_sq)
 
         doc_table_entries[current_id] = (url, doc_length)
 
-        for term, c_total in tf_total.items():
+        for term, pos_list in term_positions.items():
+            c_total = len(pos_list)
             posting = [
                 current_id,
                 c_total,
                 tf_title.get(term, 0),
                 tf_heading.get(term, 0),
                 tf_bold.get(term, 0),
+                pos_list
             ]
 
             if term not in block_index:
