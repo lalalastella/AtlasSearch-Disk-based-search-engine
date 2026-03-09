@@ -314,6 +314,21 @@ def index_corpus(
             tf_heading = count_terms(heading_text, stemmer)
             tf_bold = count_terms(bold_text, stemmer)
 
+            #Calculate Document L2 Norm (Length)
+            doc_length_sq = 0.0
+            for term, c_total in tf_total.items():
+                w_tf = 1.0 + math.log(c_total)
+                doc_length_sq += (w_tf * w_tf)
+            doc_length = math.sqrt(doc_length_sq)
+
+            # doc table (length as the 3rd column)
+            doc_table_f.write(str(current_id))
+            doc_table_f.write("\t")
+            doc_table_f.write(url)
+            doc_table_f.write("\t")
+            doc_table_f.write(f"{doc_length:.6f}")
+            doc_table_f.write("\n")
+
             # update block index (one posting per term per doc)
             for term, c_total in tf_total.items():
                 posting = [

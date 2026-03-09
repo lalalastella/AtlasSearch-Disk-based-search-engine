@@ -136,25 +136,33 @@ class FinalIndexReader:
 
 
 # ---------- Doc table ----------
-def load_doc_table(doc_table_path: str) -> List[str]:
+def load_doc_table(doc_table_path: str) -> Tuple[List[str], List[float]]:
     if not os.path.exists(doc_table_path):
         raise FileNotFoundError(f"Doc table not found: {doc_table_path}")
 
     urls: List[str] = []
+    lengths: List[float] = []
     with open(doc_table_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
             if not line:
                 continue
             try:
-                doc_id_str, url = line.split("\t", 1)
-                doc_id = int(doc_id_str)
+                parts = line.split("\t")
+                doc_id = int(parts[0])
+                url = parts[1]
+                # Default to 1.0 if the length column is missing
+                length = float(parts[2]) if len(parts) > 2 else 1.0
             except ValueError:
                 continue
+            
             if doc_id >= len(urls):
                 urls.extend([""] * (doc_id - len(urls) + 1))
+                lengths.extend([1.0] * (doc_id - len(lengths) + 1))
             urls[doc_id] = url
-    return urls
+            lengths[doc_id] = length
+            
+    return urls, lengths
 
 
 # ---------- Posting parsing helpers ----------
@@ -248,6 +256,10 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
                               w_title=w_title, w_heading=w_heading, w_bold=w_bold)
             scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
 
+    for doc_id in scores:
+        if doc_lengths[doc_id] > 0:
+            scores[doc_id] /= doc_lengths[doc_id]
+
     ranked = list(scores.items())
     ranked.sort(key=lambda x: (-x[1], x[0]))
     return ranked
@@ -263,7 +275,7 @@ class SearchEngineM2:
                  boolean_only: bool = False):
         self.stemmer = get_stemmer()
         self.index_reader = FinalIndexReader(index_path=index_path, postings_cache_size=postings_cache_size)
-        self.doc_urls = load_doc_table(doc_table_path)
+        self.doc_urls, self.doc_lengths = load_doc_table(doc_table_path)
         self.n_docs = len(self.doc_urls)
         self.w_title = w_title
         self.w_heading = w_heading
@@ -325,6 +337,7 @@ class SearchEngineM2:
                 w_title=self.w_title,
                 w_heading=self.w_heading,
                 w_bold=self.w_bold,
+                doc_lengths=self.doc_lengths # added pass length
             )[:top_k]
 
         results = []
