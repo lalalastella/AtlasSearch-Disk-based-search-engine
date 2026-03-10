@@ -390,9 +390,12 @@ def index_corpus(
         found_links = re.findall(r'href=[\'"]?([^\'" >]+)', content)
         valid_out_links = []
         for link in found_links:
-            absolute_link = urljoin(url, link)
-            absolute_link = urldefrag(absolute_link)[0]
-            valid_out_links.append(absolute_link)
+            try:
+                absolute_link = urljoin(url, link)
+                absolute_link = urldefrag(absolute_link)[0]
+                valid_out_links.append(absolute_link)
+            except ValueError:
+                continue
         out_graph_urls[current_id] = valid_out_links
 
         doc_length_sq = 0.0
@@ -502,7 +505,7 @@ def index_corpus(
             os.rmdir(partial_dir)
         except OSError:
             pass
-            
+
 def main():
     ap = argparse.ArgumentParser(description="M1 Indexer (Developer) - progress bar + partial offload + merge")
     ap.add_argument("--corpus", required=True, help="Root directory containing domain folders with .json pages")
