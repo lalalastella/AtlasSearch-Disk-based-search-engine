@@ -376,7 +376,7 @@ class SearchEngineM2:
         all_query_terms = unigrams + bigrams
 
         if not unigrams:
-            elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
+            elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
             return {
                 "query": raw_query,
                 "normalized_terms": [],
@@ -390,7 +390,7 @@ class SearchEngineM2:
         for term in unigrams:
             postings = self.index_reader.get_postings(term)
             if not postings:
-                elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
+                elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
                 return {
                     "query": raw_query,
                     "normalized_terms": all_query_terms,
@@ -409,7 +409,7 @@ class SearchEngineM2:
         candidate_doc_ids = intersect_sorted_docids(docid_lists)
 
         if not candidate_doc_ids:
-            elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
+            elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
             return {
                 "query": raw_query,
                 "normalized_terms": all_query_terms,
@@ -440,7 +440,7 @@ class SearchEngineM2:
             url = self.doc_urls[doc_id] if 0 <= doc_id < len(self.doc_urls) else ""
             results.append({"doc_id": doc_id, "url": url, "score": score})
 
-        elapsed_ms = operator.sub(time.perf_counter(), t0) * 1000.0
+        elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
         return {
             "query": raw_query,
             "normalized_terms": all_query_terms,
