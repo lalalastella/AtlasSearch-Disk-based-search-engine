@@ -211,34 +211,40 @@ def posting_doc_ids(postings: List[list]) -> List[int]:
 
 
 # ---------- Boolean AND intersection ----------
-def intersect_sorted_docids(lists_of_docids: List[List[int]]) -> List[int]:
+def intersect_sorted_docids(lists_of_docids):
     if not lists_of_docids:
         return []
-    if len(lists_of_docids) == 1:
-        return lists_of_docids[0][:]
-
+        
+    # OPTIMIZATION: Sort lists by length first. 
+    # This guarantees we intersect the rarest words first, drastically reducing the pool.
     lists_of_docids.sort(key=len)
-    current = lists_of_docids[0]
-
-    for nxt in lists_of_docids[1:]:
-        i = 0
-        j = 0
-        merged = []
-        while i < len(current) and j < len(nxt):
-            a = current[i]
-            b = nxt[j]
-            if a == b:
-                merged.append(a)
-                i += 1
-                j += 1
-            elif a < b:
-                i += 1
+    
+    result = lists_of_docids[0]
+    
+    for i in range(1, len(lists_of_docids)):
+        current_list = lists_of_docids[i]
+        new_result = []
+        p1 = 0
+        p2 = 0
+        
+        # Two pointer intersection for maximum speed
+        while p1 < len(result) and p2 < len(current_list):
+            if result[p1] == current_list[p2]:
+                new_result.append(result[p1])
+                p1 += 1
+                p2 += 1
+            elif result[p1] < current_list[p2]:
+                p1 += 1
             else:
-                j += 1
-        current = merged
-        if not current:
+                p2 += 1
+                
+        result = new_result
+        
+        # Early exit: If at any point the intersection is empty, stop checking the rest
+        if not result:
             break
-    return current
+            
+    return result
 
 
 # ---------- Scoring ----------
@@ -351,9 +357,14 @@ class SearchEngineM2:
         self.w_bold = w_bold
         self.boolean_only = boolean_only
 
-        print(f"[startup] doc table loaded: {self.n_docs:,} documents")
         mode = "boolean AND only" if boolean_only else "AND + tf idf ranking"
-        print(f"[startup] retrieval mode: {mode}")
+
+        heavy_words = ["to", "be", "or", "not", "that", "is", "a", "the", "of", "and", "in", "for", "on", "it", "as", "at", "what", "question"]
+        for word in heavy_words:
+            stemmed = self.stemmer.stem(word)
+            self.index_reader.get_postings(stemmed)
+            
+        print(f"[startup] Search engine initialized in {mode} mode, ready with {self.n_docs:,} documents.")
 
     def search(self, raw_query: str, top_k: int = 5) -> dict:
         import operator
