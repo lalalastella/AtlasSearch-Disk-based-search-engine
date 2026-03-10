@@ -254,7 +254,7 @@ def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_b
 def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
                           w_title, w_heading, w_bold, doc_lengths, pagerank_scores):
     cand_set = set(candidate_doc_ids)
-    scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
+    base_scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
     doc_term_positions = {doc_id: {} for doc_id in candidate_doc_ids}
 
     import math
@@ -282,38 +282,56 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
             
             tfw = weighted_tf(tf_total, tf_title, tf_heading, tf_bold,
                               w_title=w_title, w_heading=w_heading, w_bold=w_bold)
-            scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
+            base_scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
 
-    for doc_id in scores:
+    for doc_id in base_scores:
         if doc_lengths[doc_id] > 0:
-            scores[doc_id] /= doc_lengths[doc_id]
-            
+            base_scores[doc_id] /= doc_lengths[doc_id]
+        base_scores[doc_id] *= pagerank_scores[doc_id]
+
+    # OPTIMIZATION 1: First we sort all the pages by their normal score and only keep the top 500.
+    # This stops the program from doing hard math on thousands of bad pages.
+    ranked_base = list(base_scores.items())
+    ranked_base.sort(key=lambda item: item[1], reverse=True)
+    top_candidates = ranked_base[:500]
+    
+    final_scores = []
+    
+    for doc_id, score in top_candidates:
         unigrams = [t for t in query_terms if " " not in t and t in doc_term_positions[doc_id]]
+        
         if len(unigrams) > 1:
             min_dist = float('inf')
-            for i in range(len(unigrams)):
-                for j in range(i + 1, len(unigrams)):
-                    pos1 = doc_term_positions[doc_id][unigrams[i]]
-                    pos2 = doc_term_positions[doc_id][unigrams[j]]
-                    for p1 in pos1:
-                        for p2 in pos2:
-                            dist = abs(p1 - p2)
-                            if dist < min_dist:
-                                min_dist = dist
+            
+            # OPTIMIZATION 2: Instead of comparing every word to every other word,
+            # we only compare words that are right next to each other in the search box.
+            for i in range(len(unigrams) - 1):
+                term1 = unigrams[i]
+                term2 = unigrams[i+1]
+                
+                # OPTIMIZATION 3: We only look at the first 50 times a word shows up on a page.
+                # This stops huge slowdowns when a common word appears hundreds of times.
+                pos1 = doc_term_positions[doc_id].get(term1, [])[:50]
+                pos2 = doc_term_positions[doc_id].get(term2, [])[:50]
+                
+                for p1 in pos1:
+                    for p2 in pos2:
+                        dist = abs(p1 - p2)
+                        if dist < min_dist:
+                            min_dist = dist
             
             if min_dist == 1:
-                scores[doc_id] *= 1.5
+                score *= 1.5
             elif min_dist <= 3:
-                scores[doc_id] *= 1.2
+                score *= 1.2
             elif min_dist <= 10:
-                scores[doc_id] *= 1.1
+                score *= 1.1
 
-        scores[doc_id] *= pagerank_scores[doc_id]
+        final_scores.append((doc_id, score))
 
-    ranked = list(scores.items())
-    ranked.sort(key=lambda item: item[0])
-    ranked.sort(key=lambda item: item[1], reverse=True)
-    return ranked
+    final_scores.sort(key=lambda item: item[0])
+    final_scores.sort(key=lambda item: item[1], reverse=True)
+    return final_scores
 
 
 # ---------- Search engine ----------
