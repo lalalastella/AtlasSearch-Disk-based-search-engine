@@ -392,15 +392,8 @@ class SearchEngineM2:
             if postings:
                 postings_by_term[term] = postings
 
-        # Sort unigrams from rarest to most common based on document frequency
-        unigrams.sort(key=lambda t: len(postings_by_term[t]))
-        
-        filtered_unigrams = []
-        for t in unigrams:
-            # drop any remaining words that appear in more than 20 percent of the corpus
-            if len(filtered_unigrams) >= 2 and len(postings_by_term[t]) > (self.n_docs * 0.20):
-                continue
-            filtered_unigrams.append(t)
+        docid_lists = [posting_doc_ids(postings_by_term[t]) for t in unigrams]
+        candidate_doc_ids = intersect_sorted_docids(docid_lists)
 
         if not candidate_doc_ids:
             elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
