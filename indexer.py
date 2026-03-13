@@ -476,6 +476,10 @@ def index_corpus(
                 pr = pagerank_scores[i]
                 doc_table_f.write(f"{i}\t{u}\t{length:.6f}\t{pr:.6f}\n")
 
+    # 保存链接图供 HITS 使用
+    with open(os.path.join(out_dir, "link_graph.json"), "w", encoding="utf8") as f:
+        json.dump({str(k): v for k, v in out_graph_ids.items()}, f)
+
     print("Starting kway merge of partial indexes...")
     offsets_path = os.path.join(out_dir, "term_offsets.json")
     unique_tokens = kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000)
