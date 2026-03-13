@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 import os
 import re
@@ -10,7 +9,7 @@ import argparse
 import math
 from urllib.parse import urldefrag
 
-# ---------- Stemming (Porter) ----------
+# Initialize porter Stemmer for token stemming
 def get_stemmer():
     try:
         from nltk.stem import PorterStemmer
@@ -20,7 +19,7 @@ def get_stemmer():
         ) from e
     return PorterStemmer()
 
-# ---------- Robust HTML parsing ----------
+# Extract important HTML tags 处理不完整的HTML代码
 def extract_text_fields(html_content: str):
     """
     Returns (title_text, heading_text, bold_text, all_text).
@@ -54,12 +53,12 @@ def extract_text_fields(html_content: str):
         return title_text, heading_text, bold_text, all_text
 
     except Exception:
-        # Fallback: strip tags crudely, treat as plain text
+        # Fallback to Regex 过滤HTML标签提取纯文本
         text = re.sub(r"<[^>]+>", " ", html_content)
         text = re.sub(r"\s+", " ", text).strip()
         return "", "", "", text
 
-# ---------- Tokenization: alphanumeric sequences ----------
+# Tokenizer 提取所有的 alphanumeric 序列
 def iter_alnum_tokens(text: str):
     """
     Spec: tokens are all alphanumeric sequences.
@@ -78,6 +77,7 @@ def iter_alnum_tokens(text: str):
     if buf:
         yield "".join(buf)
 
+# Count unigrams and bigrams frequencies
 def count_terms(text: str, stemmer):
     counts = {}
     tokens = []
@@ -97,7 +97,7 @@ def count_terms(text: str, stemmer):
         
     return counts
 
-# word position for proximity
+# Record word positions 记录每个词的索引位置 for proximity scoring
 def get_terms_and_positions(text: str, stemmer):
     positions = {}
     tokens = []
@@ -119,7 +119,7 @@ def get_terms_and_positions(text: str, stemmer):
         
     return positions
 
-# ---------- Progress display ----------
+# Progress display
 def render_progress_bar(done, total, width=32):
     if total <= 0:
         return "[" + ("#" * width) + "]"
@@ -141,12 +141,11 @@ def print_progress(done_files, total_files, docs_indexed, flush_count, stage="in
     # Print one-line updating progress
     print(msg, end="\n" if force_newline else "", flush=True)
 
-# ---------- Partial index IO ----------
+# Write in memory block to disk 将内存中的索引写入本地磁盘
 def write_partial_index(block_index, partial_path):
     """
     block_index: dict[str, list[list[int]]]
       posting = [doc_id, tf_total, tf_title, tf_heading, tf_bold]
-    Writes sorted-by-term lines to partial_path.
     """
     os.makedirs(os.path.dirname(partial_path), exist_ok=True)
     term_count = 0
@@ -180,10 +179,10 @@ def partial_reader(path):
             postings = json.loads(postings_json)
             yield term, postings
 
+# Use a min heap 实施多路归并合并所有 partial indexes
 def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_progress_every=5000):
     """
     K-way merge sorted partial files into one sorted final index.
-    Prints merge progress periodically.
     """
     iters = [partial_reader(p) for p in partial_paths]
     heap = []
@@ -225,7 +224,7 @@ def kway_merge_partials(partial_paths, final_index_path, offsets_path, merge_pro
             except StopIteration:
                 pass
 
-            merged.sort(key=lambda p: p[0])
+            merged.sort(key=lambda p: p[0]) # 按照 doc_id 排序
 
             pos = out.tell()
             offsets[term] = pos
@@ -297,7 +296,8 @@ def index_corpus(
                 obj = json.load(f)
             base_url = urldefrag(obj.get("url", ""))[0]
             content = obj.get("content", "")
-            
+
+            # Extract anchor text 提取hyperlink文本
             for match in re.finditer(r'<a\s+(?:[^>]*?\s+)?href=[\'"]([^\'" >]+)[\'"][^>]*>(.*?)</a>', content, re.IGNORECASE | re.DOTALL):
                 link = urldefrag(urljoin(base_url, match.group(1)))[0]
                 anchor_text = re.sub(r'<[^>]+>', ' ', match.group(2))
@@ -353,6 +353,7 @@ def index_corpus(
         url = urldefrag(url)[0]
         content = obj.get("content", "")
 
+        # MD5 hash for exact duplicate detection 精确网页去重
         content_bytes = content.encode("utf8", errors="ignore")
         exact_hash = hashlib.md5(content_bytes).hexdigest()
         if exact_hash in exact_hashes:
@@ -387,6 +388,7 @@ def index_corpus(
         doc_id += 1
         url_to_id[url] = current_id
 
+        # Extract outlinks for PageRank 提取出链并过滤无效链接
         found_links = re.findall(r'href=[\'"]?([^\'" >]+)', content)
         valid_out_links = []
         for link in found_links:
@@ -454,6 +456,7 @@ def index_corpus(
             if target_url in url_to_id:
                 out_graph_ids[i].append(url_to_id[target_url])
 
+    # Run PageRank power iteration 10 times 计算网页权重, damping factor 0.85
     for iteration in range(10):
         new_pr = {}
         for i in range(doc_id):
