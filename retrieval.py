@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Milestone 2 (M2) Search Component for the ICS Search Engine assignment.
-
-Compatible with the M1 indexer output format previously defined:
-- final_index.tsv : one line per term
-    term<TAB>[ [doc_id, tf_total, tf_title, tf_heading, tf_bold], ... ]
-  (also supports a simpler M1 variant: [ [doc_id, tf_total], ... ])
-- doc_table.tsv   : doc_id<TAB>url
-
-Key properties:
-- Console search interface (acceptable for M2)
-- Query normalization matches spec: alphanumeric sequences + lowercase + Porter stemming
-- Supports boolean AND retrieval (minimum M2 requirement)
-- Optional tf-idf ranking with important-word boosts (title/heading/bold)
-- Does NOT load the entire inverted index into memory
-  (loads only lexicon offsets + doc table; postings are read from disk on demand)
-"""
 
 from __future__ import annotations
 
@@ -29,7 +11,7 @@ from collections import OrderedDict
 from typing import Dict, List, Tuple
 
 
-# ---------- Stemming (Porter) ----------
+# Porter Stemmer for token stemming 统一词根
 def get_stemmer():
     try:
         from nltk.stem import PorterStemmer
@@ -42,7 +24,7 @@ def get_stemmer():
     return PorterStemmer()
 
 
-# ---------- Tokenization: alphanumeric sequences ----------
+# 提取所有的 alphanumeric 序列作为 token
 def iter_alnum_tokens(text: str):
     """Spec-compatible tokenizer: maximal consecutive runs where char.isalnum()."""
     if not text:
@@ -58,7 +40,7 @@ def iter_alnum_tokens(text: str):
     if buf:
         yield "".join(buf)
 
-
+# 处理queries lowercase, stemming, 并提取 unigrams and bigrams
 def normalize_query(query: str, stemmer) -> Tuple[List[str], List[str]]:
     tokens = []
     for raw in iter_alnum_tokens(query):
@@ -84,7 +66,7 @@ def normalize_query(query: str, stemmer) -> Tuple[List[str], List[str]]:
     return unigrams, bigrams
 
 
-# ---------- Disk-backed final index access ----------
+# Disk-backed final index access 
 class FinalIndexReader:
     """
     Reads postings from final_index.tsv via a lexicon of byte offsets.
@@ -98,6 +80,7 @@ class FinalIndexReader:
         self._cache_max = max(1, postings_cache_size)
         self._build_lexicon_offsets()
 
+    # 建立dictionary byte offsets 方便后续快速读取
     def _build_lexicon_offsets(self):
         if not os.path.exists(self.index_path):
             raise FileNotFoundError(f"Index file not found: {self.index_path}")
@@ -121,6 +104,7 @@ class FinalIndexReader:
         ms = (time.perf_counter() - t0) * 1000.0
         print(f"[startup] lexicon entries loaded: {count:,} (offsets only) in {ms:.1f} ms")
 
+    # 根据 term 提取对应的 posting list
     def get_postings(self, term: str) -> List[list]:
         if term in self._cache:
             self._cache.move_to_end(term)
@@ -147,8 +131,8 @@ class FinalIndexReader:
             self._cache.popitem(last=False)
         return postings
 
-
-# ---------- Doc table ----------
+# Doc table 
+# 加载文档表显示 doc_id 到 URL 及其权重信息
 def load_doc_table(doc_table_path: str):
     import os
     if not os.path.exists(doc_table_path):
@@ -183,7 +167,8 @@ def load_doc_table(doc_table_path: str):
     return urls, lengths, pageranks
 
 
-# ---------- Posting parsing helpers ----------
+# Posting parsing helpers 
+# 解析 posting 列表提取词频和位置信息
 def parse_posting(post: list):
     """Supports [doc_id, tf] or [doc_id, tf_total, tf_title, tf_heading, tf_bold]."""
     if not isinstance(post, list) or len(post) < 2:
@@ -210,7 +195,7 @@ def posting_doc_ids(postings: List[list]) -> List[int]:
     return ids
 
 
-# ---------- Boolean AND intersection ----------
+# Boolean AND intersection
 def intersect_sorted_docids(lists_of_docids):
     if not lists_of_docids:
         return []
@@ -247,7 +232,7 @@ def intersect_sorted_docids(lists_of_docids):
     return result
 
 
-# ---------- Scoring ----------
+# Scoring
 def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_bold):
     # tf_total already includes all regions; add only incremental boosts
     return (
@@ -295,7 +280,7 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
             base_scores[doc_id] /= doc_lengths[doc_id]
         base_scores[doc_id] *= pagerank_scores[doc_id]
 
-    # OPTIMIZATION 1: First we sort all the pages by their normal score and only keep the top 500.
+   # 第一步优化 先根据基础得分排序并只保留前500名，减少无效计算
     # This stops the program from doing hard math on thousands of bad pages.
     ranked_base = list(base_scores.items())
     ranked_base.sort(key=lambda item: item[1], reverse=True)
@@ -309,13 +294,13 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
         if len(unigrams) > 1:
             min_dist = float('inf')
             
-            # OPTIMIZATION 2: Instead of comparing every word to every other word,
+            # 第二步优化 只比较在查询中相邻的词汇位置
             # we only compare words that are right next to each other in the search box.
             for i in range(len(unigrams) - 1):
                 term1 = unigrams[i]
                 term2 = unigrams[i+1]
                 
-                # OPTIMIZATION 3: We only look at the first 50 times a word shows up on a page.
+                # 第三步优化 限制相同词汇的位置比较次数防止常见词导致卡顿
                 # This stops huge slowdowns when a common word appears hundreds of times.
                 pos1 = doc_term_positions[doc_id].get(term1, [])[:50]
                 pos2 = doc_term_positions[doc_id].get(term2, [])[:50]
@@ -340,7 +325,7 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     return final_scores
 
 
-# ---------- Search engine ----------
+# Search engine 
 class SearchEngineM2:
     def __init__(self, index_path: str, doc_table_path: str,
                  postings_cache_size: int = 64,
@@ -359,6 +344,7 @@ class SearchEngineM2:
 
         mode = "boolean AND only" if boolean_only else "AND + tf idf ranking"
 
+        # 引擎初始化提前预热缓存 Cache Prewarming 解决冷启动延迟
         heavy_words = ["to", "be", "or", "not", "that", "is", "a", "the", "of", "and", "in", "for", "on", "it", "as", "at", "what", "question"]
         for word in heavy_words:
             stemmed = self.stemmer.stem(word)
@@ -366,6 +352,7 @@ class SearchEngineM2:
             
         print(f"[startup] Search engine initialized in {mode} mode, ready with {self.n_docs:,} documents.")
 
+    # 核心搜索逻辑处理 query 并合并结果
     def search(self, raw_query: str, top_k: int = 5) -> dict:
         import operator
         import time
@@ -479,7 +466,7 @@ class SearchEngineM2:
             self.print_search(q, top_k=top_k)
 
 
-# ---------- CLI ----------
+# CLI
 def main():
     ap = argparse.ArgumentParser(description="M2 Search Component (AND retrieval, optional tf-idf ranking)")
     ap.add_argument("--index", required=True, help="Path to final_index.tsv from M1")
@@ -524,8 +511,6 @@ def main():
         for q in args.queries:
             engine.print_search(q, top_k=args.top_k)
         return
-
-    # Interactive console interface (acceptable for M2)
     engine.repl(top_k=args.top_k)
 
 
