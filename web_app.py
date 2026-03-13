@@ -36,7 +36,7 @@ HTML_TEMPLATE = """
     {% for r in results %}
         <div class="result">
             <a href="{{r.url}}" target="_blank">{{r.url}}</a><br>
-            Score: {{ "%.4f"|format(r.score) }}
+            Score: {{ "%.8f"|format(r.score) }}
         </div>
     {% endfor %}
 </body>
