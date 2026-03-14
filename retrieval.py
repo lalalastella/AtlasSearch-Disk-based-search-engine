@@ -244,7 +244,7 @@ def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_b
 
 def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
                           w_title, w_heading, w_bold, doc_lengths, pagerank_scores,
-                          out_links=None, in_links=None, ranking_mode="both"):
+                          ranking_mode="pagerank"):
     cand_set = set(candidate_doc_ids)
     base_scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
     doc_term_positions = {doc_id: {} for doc_id in candidate_doc_ids}
@@ -277,7 +277,7 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
             base_scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
 
     # PageRank 归一化
-    if ranking_mode in ("both", "pagerank"):
+    if ranking_mode == "pagerank":
         pr_vals = [pagerank_scores[d] for d in base_scores]
         max_pr = max(pr_vals) if pr_vals else 1.0
         min_pr = min(pr_vals) if pr_vals else 0.0
@@ -299,15 +299,6 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     ranked_base.sort(key=lambda item: item[1], reverse=True)
     top_candidates = ranked_base[:500]
 
-    # HITS 只对 top 500 候选跑
-    # HITS authority 加分
-    if ranking_mode in ("both", "hits"):
-        if out_links and in_links and len(top_candidates) > 1:
-            top_ids = [doc_id for doc_id, _ in top_candidates]
-            hits_auth = compute_hits(top_ids, out_links, in_links, iterations=10)
-            top_candidates = [(doc_id, score * (1.0 + 0.5 * hits_auth.get(doc_id, 0.0)))
-                              for doc_id, score in top_candidates]
-    
     final_scores = []
     
     for doc_id, score in top_candidates:
@@ -346,39 +337,6 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     final_scores.sort(key=lambda item: item[1], reverse=True)
     return final_scores
 
-def compute_hits(candidate_doc_ids, out_links, in_links, iterations=10):
-    """对候选文档子图跑 HITS，返回 authority 分数"""
-    cand_set = set(candidate_doc_ids)
-    
-    # 初始化
-    auth = {d: 1.0 for d in candidate_doc_ids}
-    hub = {d: 1.0 for d in candidate_doc_ids}
-    
-    for _ in range(iterations):
-        # 更新 authority：被多少候选页面链接到
-        new_auth = {d: 0.0 for d in candidate_doc_ids}
-        for d in candidate_doc_ids:
-            for src in in_links.get(d, []):
-                if src in cand_set:
-                    new_auth[d] += hub[src]
-        
-        # 更新 hub：链接到多少候选页面
-        new_hub = {d: 0.0 for d in candidate_doc_ids}
-        for d in candidate_doc_ids:
-            for tgt in out_links.get(d, []):
-                if tgt in cand_set:
-                    new_hub[d] += new_auth[tgt]
-        
-        # 归一化
-        max_auth = max(new_auth.values()) if new_auth else 1.0
-        max_hub = max(new_hub.values()) if new_hub else 1.0
-        if max_auth > 0:
-            auth = {d: v / max_auth for d, v in new_auth.items()}
-        if max_hub > 0:
-            hub = {d: v / max_hub for d, v in new_hub.items()}
-    
-    return auth
-
 # Search engine 
 class SearchEngineM2:
     def __init__(self, index_path: str, doc_table_path: str,
@@ -395,27 +353,7 @@ class SearchEngineM2:
         self.w_heading = w_heading
         self.w_bold = w_bold
         self.boolean_only = boolean_only
-        # 加载链接图用于 HITS
-        link_graph_path = os.path.join(os.path.dirname(index_path), "link_graph.json")
-        if os.path.exists(link_graph_path):
-            with open(link_graph_path, "r", encoding="utf8") as f:
-                raw = json.load(f)
-            self.out_links = {int(k): v for k, v in raw.items()}
-            # 构建反向链接图（谁链接到我）
-            self.in_links = {}
-            for src, targets in self.out_links.items():
-                for tgt in targets:
-                    if tgt not in self.in_links:
-                        self.in_links[tgt] = []
-                    self.in_links[tgt].append(src)
-            print(f"[startup] Link graph loaded: {len(self.out_links):,} nodes")
-        else:
-            self.out_links = {}
-            self.in_links = {}
-            print("[startup] No link graph found, HITS disabled")
-
-
-        mode = "boolean AND only" if boolean_only else "AND + tf idf ranking"
+        mode = "boolean AND only" if boolean_only else "AND + tf idf + pagerank ranking"
 
         # 引擎初始化提前预热缓存 Cache Prewarming 解决冷启动延迟
         heavy_words = ["to", "be", "or", "not", "that", "is", "a", "the", "of", "and", "in", "for", "on", "it", "as", "at", "what", "question"]
@@ -423,10 +361,10 @@ class SearchEngineM2:
             stemmed = self.stemmer.stem(word)
             self.index_reader.get_postings(stemmed)
             
-        print(f"[startup] Search engine initialized in {mode} mode, ready with {self.n_docs:,} documents.")
+        print(f"[startup] Search engine initialized in {mode}, ready with {self.n_docs:,} documents.")
 
     # 核心搜索逻辑处理 query 并合并结果
-    def search(self, raw_query: str, top_k: int = 5, ranking_mode: str = "both") -> dict:
+    def search(self, raw_query: str, top_k: int = 5, ranking_mode: str = "pagerank") -> dict:
         import operator
         import time
         from typing import Dict, List
@@ -503,8 +441,6 @@ class SearchEngineM2:
                 w_bold=self.w_bold,
                 doc_lengths=self.doc_lengths,
                 pagerank_scores=self.doc_pageranks,
-                out_links=self.out_links,
-                in_links=self.in_links,
                 ranking_mode=ranking_mode
             )[:top_k]
 
@@ -554,7 +490,7 @@ class SearchEngineM2:
 
 # CLI
 def main():
-    ap = argparse.ArgumentParser(description="M2 Search Component (AND retrieval, optional tf-idf ranking)")
+    ap = argparse.ArgumentParser(description="M3 Search Component (AND retrieval with tf-idf + PageRank ranking)")
     ap.add_argument("--index", required=True, help="Path to final_index.tsv from M1")
     ap.add_argument("--docs", required=True, help="Path to doc_table.tsv from M1")
     ap.add_argument("--top-k", type=int, default=5, help="Number of results to display (default: 5)")

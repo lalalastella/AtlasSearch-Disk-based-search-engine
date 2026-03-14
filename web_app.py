@@ -104,48 +104,6 @@ HTML_TEMPLATE = """
         }
         .search-box button:hover { background: var(--gold-hover); }
 
-        /* Ranking toggle */
-        .controls {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin-bottom: 32px;
-            flex-wrap: wrap;
-        }
-        .controls label {
-            font-size: 13px;
-            color: var(--text-dim);
-            font-weight: 500;
-            letter-spacing: 0.5px;
-            text-transform: uppercase;
-            margin-right: 6px;
-        }
-        .toggle-group {
-            display: flex;
-            border-radius: 8px;
-            overflow: hidden;
-            border: 1px solid var(--card-border);
-        }
-        .toggle-group input[type=radio] { display: none; }
-        .toggle-group label.toggle-btn {
-            padding: 7px 18px;
-            font-size: 13px;
-            font-weight: 500;
-            color: var(--text-mid);
-            background: transparent;
-            cursor: pointer;
-            text-transform: none;
-            letter-spacing: 0;
-            transition: all 0.2s;
-            border-right: 1px solid var(--card-border);
-        }
-        .toggle-group label.toggle-btn:last-child { border-right: none; }
-        .toggle-group input[type=radio]:checked + label.toggle-btn {
-            background: var(--gold);
-            color: var(--navy);
-            font-weight: 600;
-        }
-
         /* Stats bar */
         .stats {
             font-size: 14px;
@@ -221,23 +179,6 @@ HTML_TEMPLATE = """
                 <input type="text" name="q" value="{{query}}" placeholder="Search ICS web pages..." autofocus>
                 <button type="submit">Search</button>
             </div>
-
-            <div class="controls">
-                <label>Ranking:</label>
-                <div class="toggle-group">
-                    <input type="radio" name="mode" id="mode-both" value="both" {{'checked' if mode=='both'}}>
-                    <label class="toggle-btn" for="mode-both">Both</label>
-
-                    <input type="radio" name="mode" id="mode-pagerank" value="pagerank" {{'checked' if mode=='pagerank'}}>
-                    <label class="toggle-btn" for="mode-pagerank">PageRank</label>
-
-                    <input type="radio" name="mode" id="mode-hits" value="hits" {{'checked' if mode=='hits'}}>
-                    <label class="toggle-btn" for="mode-hits">HITS</label>
-
-                    <input type="radio" name="mode" id="mode-none" value="none" {{'checked' if mode=='none'}}>
-                    <label class="toggle-btn" for="mode-none">TF-IDF Only</label>
-                </div>
-            </div>
         </form>
 
         {% if stats %}
@@ -267,25 +208,18 @@ HTML_TEMPLATE = """
 </html>
 """
 
-MODE_LABELS = {
-    "both": "PageRank + HITS",
-    "pagerank": "PageRank Only",
-    "hits": "HITS Only",
-    "none": "TF-IDF Only"
-}
+MODE_LABELS = {"pagerank": "TF-IDF + PageRank"}
 
 @app.route("/", methods=["GET"])
 def home():
     query = request.args.get("q", "")
-    mode = request.args.get("mode", "both")
-    if mode not in MODE_LABELS:
-        mode = "both"
+    mode = "pagerank"
 
     results = []
     stats = None
 
     if query:
-        search_out = engine.search(query, top_k=20, ranking_mode=mode)
+        search_out = engine.search(query, top_k=20, ranking_mode="pagerank")
         results = search_out["results"]
         stats = search_out
 
