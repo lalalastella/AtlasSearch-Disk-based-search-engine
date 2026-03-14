@@ -1,49 +1,59 @@
-# ICS Search Engine (Developer Track) — Milestone 3
+# ICS Search Engine (Developer Track) — Final M3 Version
 
-This repository contains our final **on-disk search engine** for the ICS Search Engine assignment (Developer Track).
+This repository contains our final **disk-based search engine** for the ICS Search Engine assignment.
 
-The project includes:
+Our final system includes:
 
-- **Indexer** for building an inverted index from the ICS corpus
-- **Retrieval engine** for ranked query processing
-- **GUI interface** using Tkinter
-- **Web interface** using Flask
+- an **indexer** that builds an on-disk inverted index from the corpus
+- a **retrieval engine** that performs Boolean AND candidate generation with ranked results
+- a **Tkinter GUI** for local desktop search demos
+- a **Flask web interface** for browser-based demos
 
-The implementation is designed to satisfy the **Developer** constraints:
+The implementation is designed around the **Developer Track** constraints:
 
-- index stored on disk (no database)
-- multiple partial-index offloads during indexing
-- final merged on-disk inverted index
-- retrieval reads postings from disk on demand instead of loading the full inverted index into memory
+- the index is stored on disk
+- indexing uses **multiple partial offloads** instead of holding the full index in memory
+- the final index is merged into a single on-disk file
+- retrieval reads postings **on demand via byte offsets** rather than loading the full inverted index into RAM
+
+---
+
+## Final Ranking Design
+
+The final ranking path in this version is intentionally fixed to:
+
+**TF-IDF + field-aware boosts + proximity bonus + PageRank**
+
+We intentionally expose only the **PageRank-enhanced** mode in the final GUI/web experience so the bonus implementation maps cleanly to the rubric.
 
 ---
 
 ## Features
 
 ### Core requirements
-- Tokenization using **all alphanumeric sequences**
-- **Lowercasing**
+- tokenization using **all alphanumeric sequences**
+- **lowercasing**
 - **Porter stemming**
-- **No stopword removal**
-- Importance boosts for:
+- **no stopword removal**
+- field-aware boosting for:
   - `<title>`
   - `<h1>`, `<h2>`, `<h3>`
   - `<b>`, `<strong>`
-- Ranked retrieval with **tf-idf-based scoring**
+- ranked retrieval with **tf-idf-based scoring**
 
 ### Additional improvements / bonus features
-- Exact duplicate elimination
-- Near-duplicate elimination
+- exact duplicate elimination
+- near-duplicate elimination
 - 2-gram indexing
-- Word position indexing for proximity scoring
-- Anchor text indexing
+- word position indexing for proximity scoring
+- anchor text indexing
 - PageRank integration
-- Local GUI search interface
-- Local Web search interface
+- local GUI search interface
+- local web search interface
 
 ---
 
-## Project Structure
+## Repository Structure
 
 ```text
 .
@@ -52,47 +62,50 @@ The implementation is designed to satisfy the **Developer** constraints:
 ├── gui.py
 ├── web_app.py
 ├── README.md
-└── index_out/                # generated after indexing
+└── index_out/                     # generated after indexing
     ├── final_index.tsv
     ├── doc_table.tsv
     ├── stats.json
     ├── term_offsets.json
+    ├── link_graph.json
     └── partials/
 ```
 
 ---
 
-## Requirements
+## Dependencies
 
 - Python 3.10+
 - `lxml`
 - `nltk`
 - `flask`
 
-Install dependencies:
+Install them with:
 
 ```bash
 pip install lxml nltk flask
 ```
 
-No additional NLTK corpus download is required for `PorterStemmer`.
+No extra NLTK downloads are required for `PorterStemmer`.
 
 ---
 
-## Input Corpus Format
+## Expected Corpus Format
 
-The indexer expects a corpus root directory containing domain folders, each with JSON pages:
+The indexer expects a corpus root directory that contains domain folders, each with JSON files.
+
+Example:
 
 ```text
 ROOT/
   domain_a/
-    xxx.json
-    yyy.json
+    page1.json
+    page2.json
   domain_b/
-    zzz.json
+    page3.json
 ```
 
-Each JSON file should contain:
+Each JSON file should contain at least:
 
 - `url`
 - `content`
@@ -123,17 +136,17 @@ python indexer.py --corpus /path/to/developer_corpus --out index_out --keep-part
 ```bash
 --flush-docs N
 ```
-Flush partial index after indexing `N` documents.
+Flush a partial index after indexing `N` documents.
 
 ```bash
 --max-postings M
 ```
-Flush partial index when approximate in-memory postings exceed `M`.
+Flush a partial index when the approximate number of postings in memory exceeds `M`.
 
 ```bash
 --keep-partials
 ```
-Keep partial index files on disk. This is recommended for demo / TA verification.
+Keep partial index files on disk. This is useful for demo and TA inspection.
 
 ```bash
 --max-docs X
@@ -143,7 +156,7 @@ Debug mode: only index the first `X` documents.
 ```bash
 --progress-every K
 ```
-Update terminal progress every `K` scanned files.
+Update the terminal progress display every `K` scanned files.
 
 ### Example
 
@@ -158,35 +171,62 @@ python indexer.py \
 
 ---
 
-## Files Generated After Indexing
+## Output Files After Indexing
 
 ### `final_index.tsv`
-The merged on-disk inverted index.
+The final merged inverted index. Each line stores one term and its postings list.
 
 ### `doc_table.tsv`
-Maps each `doc_id` to:
+Document metadata table containing:
+- `doc_id`
 - URL
 - document length
 - PageRank score
 
 ### `stats.json`
-Contains indexing statistics such as:
-- indexed document count
-- unique token count
+Summary statistics such as:
+- number of indexed documents
+- number of unique tokens
 - final index size
-- partial offload count
-- elapsed time
-- duplicate skip counts
-
-### `partials/`
-Contains partial index files generated during indexing.
+- number of partial offloads
+- total indexing time
+- duplicate elimination counts
 
 ### `term_offsets.json`
-Stores term offsets created during merge.
+Byte offsets recorded during final merge.
+
+### `link_graph.json`
+Internal link graph used to derive PageRank-related information.
+
+### `partials/`
+Intermediate partial indexes created during offloading.
 
 ---
 
-## How to Run Search (Console)
+## How Retrieval Works
+
+At startup, the retrieval engine:
+
+1. scans `final_index.tsv`
+2. builds an in-memory **lexicon of byte offsets only**
+3. loads `doc_table.tsv`
+4. does **not** load the full inverted index into memory
+
+At query time, it:
+
+1. tokenizes and stems the query
+2. loads only the postings needed for the query terms
+3. intersects unigram postings with **Boolean AND semantics**
+4. ranks the candidates with:
+   - tf-idf
+   - field boosts
+   - document length normalization
+   - proximity bonus
+   - PageRank bonus
+
+---
+
+## Run Search in the Terminal
 
 Run:
 
@@ -194,7 +234,7 @@ Run:
 python retrieval.py --index index_out/final_index.tsv --docs index_out/doc_table.tsv
 ```
 
-Then type queries at the prompt.
+Then type queries in the prompt.
 
 Example queries:
 
@@ -208,7 +248,7 @@ ACM
 
 ---
 
-## How to Run Search in Batch Mode
+## Run Search in Batch Mode
 
 ```bash
 python retrieval.py \
@@ -219,9 +259,9 @@ python retrieval.py \
 
 ---
 
-## Boolean-only Mode
+## Run Boolean-only Mode
 
-To disable ranking and use strict boolean AND behavior:
+To disable ranking and keep only Boolean AND retrieval:
 
 ```bash
 python retrieval.py \
@@ -232,7 +272,7 @@ python retrieval.py \
 
 ---
 
-## How to Run the GUI
+## Run the GUI
 
 Make sure `index_out/` exists in the same directory as the Python files, then run:
 
@@ -240,14 +280,15 @@ Make sure `index_out/` exists in the same directory as the Python files, then ru
 python gui.py
 ```
 
-The GUI will open a local search window where you can:
-- type a query
-- press Enter or click Search
-- view the top ranked URLs and scores
+The GUI supports:
+- typing a query
+- pressing Enter or clicking **Search**
+- seeing top ranked URLs and scores
+- seeing result count and query latency
 
 ---
 
-## How to Run the Web Interface
+## Run the Web Interface
 
 Make sure `index_out/` exists in the same directory, then run:
 
@@ -258,78 +299,77 @@ python web_app.py
 Then open the local address shown in the terminal, typically:
 
 ```text
-http://127.0.0.1:5000/
+http://127.0.0.1:8080/
 ```
 
-The web interface supports:
-- query input
-- ranked results
+The web interface shows:
+- the query box
 - result count
-- query latency display
+- latency
+- the fixed ranking label: **TF-IDF + PageRank**
+- top ranked URLs and scores
 
 ---
 
-## Retrieval Design Summary
+## Suggested Demo Flow
 
-At startup, the retrieval system:
+A clean TA/demo walkthrough is:
 
-1. loads a lightweight lexicon of term byte offsets from `final_index.tsv`
-2. loads `doc_table.tsv`
-3. does **not** load the full inverted index into memory
-
-At query time, it:
-
-1. tokenizes and stems the query
-2. loads postings only for the needed terms
-3. intersects unigram posting lists
-4. applies tf-idf-based scoring
-5. boosts important fields
-6. uses proximity / bigrams / PageRank when available
-7. returns the top ranked URLs
-
----
-
-## Notes for Demo / TA Review
-
-Recommended demo flow:
-
-1. Show repository structure
-2. Explain `indexer.py`:
+1. show the repository structure
+2. explain `indexer.py`
    - tokenization
    - stemming
-   - field weighting
-   - duplicate detection
+   - field extraction
+   - duplicate handling
    - partial offloads
    - final merge
-3. Explain `retrieval.py`:
-   - on-disk posting access
-   - lexicon offsets
-   - boolean AND candidate generation
-   - ranking formula
-   - PageRank / proximity / bigram integration
-4. Show `stats.json`
-5. Show partial index files in `partials/`
-6. Run several queries live in console / GUI / web interface
+3. explain `retrieval.py`
+   - byte-offset lexicon
+   - disk-backed postings reads
+   - Boolean AND candidate generation
+   - tf-idf scoring
+   - field boosts
+   - proximity bonus
+   - PageRank bonus
+4. show `stats.json`
+5. show the `partials/` directory if needed
+6. run several queries in terminal / GUI / web
+
+---
+
+## Notes for Question Answering During Demo
+
+If the TA asks what the final ranking is, the shortest accurate answer is:
+
+> We use Boolean AND to generate candidates, then rank with tf-idf, field-aware boosts, proximity, and PageRank.
+
+If the TA asks how the system remains disk-based, the shortest accurate answer is:
+
+> We only keep a term-to-byte-offset lexicon in memory. The postings themselves stay on disk and are loaded on demand.
+
+If the TA asks why partial indexes exist, the shortest accurate answer is:
+
+> Partial indexes keep indexing memory bounded, and then we merge them into one final sorted index.
 
 ---
 
 ## Troubleshooting
 
-### `FileNotFoundError: Index file not found`
+### `Index file not found`
 Build the index first:
 
 ```bash
 python indexer.py --corpus /path/to/corpus --out index_out --keep-partials
 ```
 
-### `FileNotFoundError: Doc table not found`
-Make sure `doc_table.tsv` exists under `index_out/`.
+### `Doc table not found`
+Make sure `doc_table.tsv` exists inside `index_out/`.
 
-### GUI or Web app starts but shows no results
+### GUI or web app opens but shows no results
 Check that:
 - `index_out/final_index.tsv` exists
 - `index_out/doc_table.tsv` exists
-- the files are located relative to the scripts exactly as expected
+- the files are placed relative to the scripts exactly as expected
 
 ### Missing dependency
 Install required packages:
@@ -342,19 +382,19 @@ pip install lxml nltk flask
 
 ## Summary
 
-This project implements a disk-based search engine from scratch for the ICS corpus, including:
+This project implements a full disk-based search engine for the ICS corpus, including:
 
 - indexing
 - ranked retrieval
 - duplicate handling
-- n-grams
-- positions
+- 2-grams
+- positions / proximity
 - anchor text
 - PageRank
-- GUI / Web search interfaces
+- GUI and web interfaces
 
-It is designed for the Developer Track with attention to:
-- disk-based indexing
-- multiple partial offloads
-- low-memory retrieval
-- practical search quality improvements
+The final version is tuned for a clear Developer Track demo:
+- partial offloads during indexing
+- final merged on-disk inverted index
+- on-demand postings reads
+- one clean final PageRank-enhanced ranking path

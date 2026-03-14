@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+"""Disk-backed retrieval engine for the ICS search engine.
+
+This file is the query-time side of the project. Its responsibilities are:
+1. Normalize the query using the same tokenization and stemming as the indexer.
+2. Read postings lists from the final on-disk index via byte offsets.
+3. Intersect postings lists for Boolean AND candidate generation.
+4. Rank candidates with tf-idf, field boosts, proximity, and PageRank.
+5. Expose both a CLI interface and a reusable SearchEngineM2 class for the
+   GUI and web front ends.
+
+The comments are written as explanation notes that are easy to reuse during a
+TA demo.
+"""
 
 from __future__ import annotations
 
@@ -11,8 +24,11 @@ from collections import OrderedDict
 from typing import Dict, List, Tuple
 
 
-# Porter Stemmer for token stemming 统一词根
+# ---------------------------------------------------------------------------
+# Query normalization helpers
+# ---------------------------------------------------------------------------
 def get_stemmer():
+    """Create the Porter stemmer used to normalize query terms."""
     try:
         from nltk.stem import PorterStemmer
     except ImportError as e:
@@ -24,9 +40,12 @@ def get_stemmer():
     return PorterStemmer()
 
 
-# 提取所有的 alphanumeric 序列作为 token
 def iter_alnum_tokens(text: str):
-    """Spec-compatible tokenizer: maximal consecutive runs where char.isalnum()."""
+    """Yield tokens according to the assignment spec.
+
+    The tokenizer matches maximal alphanumeric runs, which keeps indexing and
+    retrieval behavior consistent.
+    """
     if not text:
         return
     buf = []
@@ -40,37 +59,53 @@ def iter_alnum_tokens(text: str):
     if buf:
         yield "".join(buf)
 
-# 处理queries lowercase, stemming, 并提取 unigrams and bigrams
+
 def normalize_query(query: str, stemmer) -> Tuple[List[str], List[str]]:
+    """Normalize a raw query into unique unigrams and unique adjacent bigrams.
+
+    Query normalization uses:
+    - lowercase
+    - Porter stemming
+    - de-duplication while preserving original order
+
+    We return both unigram and bigram terms because the ranker can use both.
+    """
     tokens = []
     for raw in iter_alnum_tokens(query):
         term = stemmer.stem(raw.lower())
         if term:
             tokens.append(term)
-            
+
     seen_uni = set()
     unigrams = []
     for t in tokens:
         if t not in seen_uni:
             seen_uni.add(t)
             unigrams.append(t)
-            
+
     seen_bi = set()
     bigrams = []
     for i in range(len(tokens) - 1):
-        bi = f"{tokens[i]} {tokens[i+1]}"
+        bi = f"{tokens[i]} {tokens[i + 1]}"
         if bi not in seen_bi:
             seen_bi.add(bi)
             bigrams.append(bi)
-            
+
     return unigrams, bigrams
 
 
-# Disk-backed final index access 
+# ---------------------------------------------------------------------------
+# Disk-backed final index reader
+# ---------------------------------------------------------------------------
 class FinalIndexReader:
-    """
-    Reads postings from final_index.tsv via a lexicon of byte offsets.
-    Does NOT load the whole inverted index in memory.
+    """Read postings from `final_index.tsv` using a byte-offset lexicon.
+
+    Important design point:
+    - We load only offsets at startup.
+    - We do *not* load the full inverted index into memory.
+    - At query time we seek directly to the bytes for the requested term.
+
+    This is the main Developer-track idea that keeps memory usage small.
     """
 
     def __init__(self, index_path: str, postings_cache_size: int = 64):
@@ -80,8 +115,8 @@ class FinalIndexReader:
         self._cache_max = max(1, postings_cache_size)
         self._build_lexicon_offsets()
 
-    # 建立dictionary byte offsets 方便后续快速读取
     def _build_lexicon_offsets(self):
+        """Scan the final index once and remember each term's byte range."""
         if not os.path.exists(self.index_path):
             raise FileNotFoundError(f"Index file not found: {self.index_path}")
 
@@ -104,8 +139,12 @@ class FinalIndexReader:
         ms = (time.perf_counter() - t0) * 1000.0
         print(f"[startup] lexicon entries loaded: {count:,} (offsets only) in {ms:.1f} ms")
 
-    # 根据 term 提取对应的 posting list
     def get_postings(self, term: str) -> List[list]:
+        """Fetch one term's postings list from disk, with a tiny LRU cache.
+
+        The cache is intentionally small. Its goal is not to hold the whole
+        index, only to avoid repeated disk reads for very common query terms.
+        """
         if term in self._cache:
             self._cache.move_to_end(term)
             return self._cache[term]
@@ -131,10 +170,18 @@ class FinalIndexReader:
             self._cache.popitem(last=False)
         return postings
 
-# Doc table 
-# 加载文档表显示 doc_id 到 URL 及其权重信息
+
+# ---------------------------------------------------------------------------
+# Document table loading
+# ---------------------------------------------------------------------------
 def load_doc_table(doc_table_path: str):
-    import os
+    """Load document metadata needed at query time.
+
+    The document table stores one row per doc_id. Retrieval uses it to map:
+    - doc_id -> URL
+    - doc_id -> document vector length
+    - doc_id -> PageRank score
+    """
     if not os.path.exists(doc_table_path):
         raise FileNotFoundError("Doc table not found")
 
@@ -154,23 +201,30 @@ def load_doc_table(doc_table_path: str):
                 pr = float(parts[3]) if len(parts) > 3 else 1.0
             except ValueError:
                 continue
-            
+
             while doc_id >= len(urls):
                 urls.append("")
                 lengths.append(1.0)
                 pageranks.append(1.0)
-            
+
             urls[doc_id] = url
             lengths[doc_id] = length
             pageranks[doc_id] = pr
-            
+
     return urls, lengths, pageranks
 
 
-# Posting parsing helpers 
-# 解析 posting 列表提取词频和位置信息
+# ---------------------------------------------------------------------------
+# Posting parsing and Boolean candidate generation
+# ---------------------------------------------------------------------------
 def parse_posting(post: list):
-    """Supports [doc_id, tf] or [doc_id, tf_total, tf_title, tf_heading, tf_bold]."""
+    """Parse one posting record from the final index.
+
+    Current posting layout:
+        [doc_id, tf_total, tf_title, tf_heading, tf_bold, positions]
+
+    The function returns the numeric fields that the ranker actually needs.
+    """
     if not isinstance(post, list) or len(post) < 2:
         raise ValueError("Malformed posting")
     doc_id = int(post[0])
@@ -182,6 +236,11 @@ def parse_posting(post: list):
 
 
 def posting_doc_ids(postings: List[list]) -> List[int]:
+    """Extract only doc_ids from a postings list.
+
+    Candidate generation uses just doc_id sequences, so this helper strips the
+    rest of the posting structure away.
+    """
     ids = []
     for p in postings:
         try:
@@ -189,30 +248,30 @@ def posting_doc_ids(postings: List[list]) -> List[int]:
             ids.append(doc_id)
         except Exception:
             continue
-    # Defensive sort if malformed order is encountered
-    if len(ids) > 1 and any(ids[i] > ids[i+1] for i in range(len(ids)-1)):
+    if len(ids) > 1 and any(ids[i] > ids[i + 1] for i in range(len(ids) - 1)):
         ids.sort()
     return ids
 
 
-# Boolean AND intersection
 def intersect_sorted_docids(lists_of_docids):
+    """Intersect sorted doc_id lists using a two-pointer merge strategy.
+
+    Why sort lists by length first?
+    Intersecting the rarest query terms first shrinks the candidate pool early,
+    which makes later intersections and ranking cheaper.
+    """
     if not lists_of_docids:
         return []
-        
-    # OPTIMIZATION: Sort lists by length first. 
-    # This guarantees we intersect the rarest words first, drastically reducing the pool.
+
     lists_of_docids.sort(key=len)
-    
     result = lists_of_docids[0]
-    
+
     for i in range(1, len(lists_of_docids)):
         current_list = lists_of_docids[i]
         new_result = []
         p1 = 0
         p2 = 0
-        
-        # Two pointer intersection for maximum speed
+
         while p1 < len(result) and p2 < len(current_list):
             if result[p1] == current_list[p2]:
                 new_result.append(result[p1])
@@ -222,19 +281,24 @@ def intersect_sorted_docids(lists_of_docids):
                 p1 += 1
             else:
                 p2 += 1
-                
+
         result = new_result
-        
-        # Early exit: If at any point the intersection is empty, stop checking the rest
         if not result:
             break
-            
+
     return result
 
 
-# Scoring
+# ---------------------------------------------------------------------------
+# Ranking helpers
+# ---------------------------------------------------------------------------
 def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_bold):
-    # tf_total already includes all regions; add only incremental boosts
+    """Compute field-aware term frequency.
+
+    tf_total already counts occurrences from the whole document, so title/
+    heading/bold values are used only as *extra* boosts rather than separate
+    additive term frequencies.
+    """
     return (
         tf_total
         + (w_title - 1.0) * tf_title
@@ -242,20 +306,38 @@ def weighted_tf(tf_total, tf_title, tf_heading, tf_bold, w_title, w_heading, w_b
         + (w_bold - 1.0) * tf_bold
     )
 
-def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_docs,
-                          w_title, w_heading, w_bold, doc_lengths, pagerank_scores,
-                          ranking_mode="pagerank"):
+
+def score_candidates_tfidf(
+    query_terms,
+    postings_by_term,
+    candidate_doc_ids,
+    n_docs,
+    w_title,
+    w_heading,
+    w_bold,
+    doc_lengths,
+    pagerank_scores,
+    ranking_mode="pagerank",
+):
+    """Score candidate documents with tf-idf plus bonus ranking signals.
+
+    Current ranking pipeline:
+    1. Sum field-aware tf-idf contributions for each query term.
+    2. Normalize by document length.
+    3. If PageRank mode is enabled, multiply by a normalized PageRank factor.
+    4. Re-rank the strongest candidates with proximity bonuses.
+    """
     cand_set = set(candidate_doc_ids)
     base_scores = {doc_id: 0.0 for doc_id in candidate_doc_ids}
     doc_term_positions = {doc_id: {} for doc_id in candidate_doc_ids}
 
-    import math
     for term in query_terms:
         postings = postings_by_term.get(term, [])
         df = len(postings)
         if df <= 0:
             continue
         idf = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
+
         for p in postings:
             try:
                 doc_id = p[0]
@@ -266,17 +348,23 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
                 positions = p[5] if len(p) > 5 else []
             except Exception:
                 continue
-                
+
             if doc_id not in cand_set:
                 continue
-                
+
             doc_term_positions[doc_id][term] = positions
-            
-            tfw = weighted_tf(tf_total, tf_title, tf_heading, tf_bold,
-                              w_title=w_title, w_heading=w_heading, w_bold=w_bold)
+            tfw = weighted_tf(
+                tf_total,
+                tf_title,
+                tf_heading,
+                tf_bold,
+                w_title=w_title,
+                w_heading=w_heading,
+                w_bold=w_bold,
+            )
             base_scores[doc_id] += (1.0 + math.log(max(tfw, 1.0))) * idf
 
-    # PageRank 归一化
+    # Length normalization and PageRank integration.
     if ranking_mode == "pagerank":
         pr_vals = [pagerank_scores[d] for d in base_scores]
         max_pr = max(pr_vals) if pr_vals else 1.0
@@ -291,39 +379,33 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
         for doc_id in base_scores:
             if doc_lengths[doc_id] > 0:
                 base_scores[doc_id] /= doc_lengths[doc_id]
-    
 
-   # 第一步优化 先根据基础得分排序并只保留前500名，减少无效计算
-    # This stops the program from doing hard math on thousands of bad pages.
+    # Only keep the strongest candidates for the more expensive proximity step.
     ranked_base = list(base_scores.items())
     ranked_base.sort(key=lambda item: item[1], reverse=True)
     top_candidates = ranked_base[:500]
 
     final_scores = []
-    
     for doc_id, score in top_candidates:
         unigrams = [t for t in query_terms if " " not in t and t in doc_term_positions[doc_id]]
-        
+
+        # Proximity bonus: reward documents where adjacent query terms appear close together.
         if len(unigrams) > 1:
-            min_dist = float('inf')
-            
-            # 第二步优化 只比较在查询中相邻的词汇位置
-            # we only compare words that are right next to each other in the search box.
+            min_dist = float("inf")
             for i in range(len(unigrams) - 1):
                 term1 = unigrams[i]
-                term2 = unigrams[i+1]
-                
-                # 第三步优化 限制相同词汇的位置比较次数防止常见词导致卡顿
-                # This stops huge slowdowns when a common word appears hundreds of times.
+                term2 = unigrams[i + 1]
+
+                # Cap position comparisons so common terms do not blow up latency.
                 pos1 = doc_term_positions[doc_id].get(term1, [])[:50]
                 pos2 = doc_term_positions[doc_id].get(term2, [])[:50]
-                
+
                 for p1 in pos1:
                     for p2 in pos2:
                         dist = abs(p1 - p2)
                         if dist < min_dist:
                             min_dist = dist
-            
+
             if min_dist == 1:
                 score *= 1.5
             elif min_dist <= 3:
@@ -337,14 +419,28 @@ def score_candidates_tfidf(query_terms, postings_by_term, candidate_doc_ids, n_d
     final_scores.sort(key=lambda item: item[1], reverse=True)
     return final_scores
 
-# Search engine 
+
+# ---------------------------------------------------------------------------
+# Search engine object used by CLI, GUI, and Flask
+# ---------------------------------------------------------------------------
 class SearchEngineM2:
-    def __init__(self, index_path: str, doc_table_path: str,
-                 postings_cache_size: int = 64,
-                 w_title: float = 3.0,
-                 w_heading: float = 2.0,
-                 w_bold: float = 1.5,
-                 boolean_only: bool = False):
+    """Main search engine wrapper.
+
+    The class name remains `SearchEngineM2` because the GUI and web app already
+    import it by that name, but the implementation here is the team's final M3
+    retrieval engine with PageRank-based ranking.
+    """
+
+    def __init__(
+        self,
+        index_path: str,
+        doc_table_path: str,
+        postings_cache_size: int = 64,
+        w_title: float = 3.0,
+        w_heading: float = 2.0,
+        w_bold: float = 1.5,
+        boolean_only: bool = False,
+    ):
         self.stemmer = get_stemmer()
         self.index_reader = FinalIndexReader(index_path=index_path, postings_cache_size=postings_cache_size)
         self.doc_urls, self.doc_lengths, self.doc_pageranks = load_doc_table(doc_table_path)
@@ -353,28 +449,36 @@ class SearchEngineM2:
         self.w_heading = w_heading
         self.w_bold = w_bold
         self.boolean_only = boolean_only
-        mode = "boolean AND only" if boolean_only else "AND + tf idf + pagerank ranking"
+        mode = "boolean AND only" if boolean_only else "AND + tf-idf + PageRank ranking"
 
-        # 引擎初始化提前预热缓存 Cache Prewarming 解决冷启动延迟
-        heavy_words = ["to", "be", "or", "not", "that", "is", "a", "the", "of", "and", "in", "for", "on", "it", "as", "at", "what", "question"]
+        # Warm the small postings cache with very common words to reduce cold-start cost.
+        heavy_words = [
+            "to", "be", "or", "not", "that", "is", "a", "the", "of", "and",
+            "in", "for", "on", "it", "as", "at", "what", "question",
+        ]
         for word in heavy_words:
             stemmed = self.stemmer.stem(word)
             self.index_reader.get_postings(stemmed)
-            
+
         print(f"[startup] Search engine initialized in {mode}, ready with {self.n_docs:,} documents.")
 
-    # 核心搜索逻辑处理 query 并合并结果
     def search(self, raw_query: str, top_k: int = 5, ranking_mode: str = "pagerank") -> dict:
-        import operator
-        import time
-        from typing import Dict, List
+        """Run one search query and return a structured result payload.
+
+        Search flow:
+        1. Normalize the query.
+        2. Load unigram postings and fail fast if any required unigram is missing.
+        3. Optionally load matching bigram postings for ranking.
+        4. Intersect unigram postings to get Boolean AND candidates.
+        5. Rank with tf-idf + PageRank + proximity.
+        """
         t0 = time.perf_counter()
-        
+
         unigrams, bigrams = normalize_query(raw_query, self.stemmer)
         all_query_terms = unigrams + bigrams
 
         if not unigrams:
-            elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
                 "query": raw_query,
                 "normalized_terms": [],
@@ -384,11 +488,12 @@ class SearchEngineM2:
             }
 
         postings_by_term: Dict[str, List[list]] = {}
-        
+
+        # Required terms: all normalized unigrams must appear for a document to match.
         for term in unigrams:
             postings = self.index_reader.get_postings(term)
             if not postings:
-                elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 return {
                     "query": raw_query,
                     "normalized_terms": all_query_terms,
@@ -398,15 +503,16 @@ class SearchEngineM2:
                 }
             postings_by_term[term] = postings
 
+        # Bigrams are optional ranking evidence, not required Boolean constraints.
         for term in bigrams:
             postings = self.index_reader.get_postings(term)
             if postings:
                 postings_by_term[term] = postings
 
-        # 按稀有度排序，最短的 posting list 放前面
+        # Intersect the rarest unigram postings first to reduce work.
         unigrams.sort(key=lambda t: len(postings_by_term[t]))
 
-        # 过滤高频词（已有2个稀有词后，跳过出现>20%的词）
+        # Skip extremely common terms after we already have enough selective terms.
         filtered_unigrams = []
         for t in unigrams:
             if len(filtered_unigrams) >= 2 and len(postings_by_term[t]) > (self.n_docs * 0.20):
@@ -417,7 +523,7 @@ class SearchEngineM2:
         candidate_doc_ids = intersect_sorted_docids(docid_lists)
 
         if not candidate_doc_ids:
-            elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
                 "query": raw_query,
                 "normalized_terms": all_query_terms,
@@ -430,7 +536,6 @@ class SearchEngineM2:
             ranked_pairs = [(doc_id, 0.0) for doc_id in candidate_doc_ids[:top_k]]
         else:
             scoring_terms = [t for t in all_query_terms if t in postings_by_term]
-            
             ranked_pairs = score_candidates_tfidf(
                 query_terms=scoring_terms,
                 postings_by_term=postings_by_term,
@@ -441,7 +546,7 @@ class SearchEngineM2:
                 w_bold=self.w_bold,
                 doc_lengths=self.doc_lengths,
                 pagerank_scores=self.doc_pageranks,
-                ranking_mode=ranking_mode
+                ranking_mode=ranking_mode,
             )[:top_k]
 
         results = []
@@ -449,7 +554,7 @@ class SearchEngineM2:
             url = self.doc_urls[doc_id] if 0 <= doc_id < len(self.doc_urls) else ""
             results.append({"doc_id": doc_id, "url": url, "score": score})
 
-        elapsed_ms = round(operator.sub(time.perf_counter(), t0) * 1000.0, 2)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "query": raw_query,
             "normalized_terms": all_query_terms,
@@ -459,6 +564,7 @@ class SearchEngineM2:
         }
 
     def print_search(self, raw_query: str, top_k: int = 5):
+        """Pretty-print one search result set for terminal demos."""
         out = self.search(raw_query, top_k=top_k)
         print("\n" + "=" * 80)
         print(f"Query: {out['query']}")
@@ -476,6 +582,7 @@ class SearchEngineM2:
                 print(f"{rank:>2}. {r['url']}  [score={r['score']:.4f}, doc_id={r['doc_id']}]")
 
     def repl(self, top_k: int = 5):
+        """Interactive terminal loop used for quick manual testing."""
         print("\nEnter queries (AND semantics). Type 'exit' or press Enter on empty line to quit.")
         while True:
             try:
@@ -488,23 +595,22 @@ class SearchEngineM2:
             self.print_search(q, top_k=top_k)
 
 
-# CLI
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
 def main():
+    """Parse command-line arguments and run the retrieval engine."""
     ap = argparse.ArgumentParser(description="M3 Search Component (AND retrieval with tf-idf + PageRank ranking)")
-    ap.add_argument("--index", required=True, help="Path to final_index.tsv from M1")
-    ap.add_argument("--docs", required=True, help="Path to doc_table.tsv from M1")
+    ap.add_argument("--index", required=True, help="Path to final_index.tsv from indexing")
+    ap.add_argument("--docs", required=True, help="Path to doc_table.tsv from indexing")
     ap.add_argument("--top-k", type=int, default=5, help="Number of results to display (default: 5)")
-    ap.add_argument("--boolean-only", action="store_true",
-                    help="Use AND-only retrieval without tf-idf ranking (minimum M2 behavior)")
-    ap.add_argument("--cache-size", type=int, default=64,
-                    help="Small LRU cache for postings lists (does not load entire index)")
+    ap.add_argument("--boolean-only", action="store_true", help="Use AND-only retrieval without ranking")
+    ap.add_argument("--cache-size", type=int, default=64, help="Small LRU cache for postings lists")
     ap.add_argument("--title-weight", type=float, default=3.0)
     ap.add_argument("--heading-weight", type=float, default=2.0)
     ap.add_argument("--bold-weight", type=float, default=1.5)
-    ap.add_argument("--queries", nargs="*", default=None,
-                    help="Run these queries non-interactively and print results")
-    ap.add_argument("--m2-demo", action="store_true",
-                    help="Run the four milestone-2 suggested queries and print top-5 URLs")
+    ap.add_argument("--queries", nargs="*", default=None, help="Run these queries non-interactively and print results")
+    ap.add_argument("--m2-demo", action="store_true", help="Run four milestone-style sample queries")
     args = ap.parse_args()
 
     engine = SearchEngineM2(
@@ -533,6 +639,7 @@ def main():
         for q in args.queries:
             engine.print_search(q, top_k=args.top_k)
         return
+
     engine.repl(top_k=args.top_k)
 
 
